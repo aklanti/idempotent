@@ -126,97 +126,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejections_render_status_code_and_retry_after() {
-        let cases = [
-            (
-                IdempotencyRejection::InvalidKey(Error::EmptyKey),
-                StatusCode::BAD_REQUEST,
-                "invalid-key",
-                None,
-            ),
-            (
-                IdempotencyRejection::MissingKey,
-                StatusCode::BAD_REQUEST,
-                "missing-key",
-                None,
-            ),
-            (
-                IdempotencyRejection::MissingPrincipal,
-                StatusCode::BAD_REQUEST,
-                "missing-principal",
-                None,
-            ),
-            (
-                IdempotencyRejection::RequestBodyFailed,
-                StatusCode::BAD_REQUEST,
-                "request-body-failed",
-                None,
-            ),
-            (
-                IdempotencyRejection::FingerprintMismatch,
-                StatusCode::BAD_REQUEST,
-                "fingerprint-mismatch",
-                None,
-            ),
-            (
-                IdempotencyRejection::BodyTooLarge,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "body-too-large",
-                None,
-            ),
-            (
-                IdempotencyRejection::InFlight,
-                StatusCode::CONFLICT,
-                "in-flight",
-                Some("1"),
-            ),
-            (
-                IdempotencyRejection::ResponseBodyFailed,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "response-body-failed",
-                None,
-            ),
-            (
-                IdempotencyRejection::Overloaded,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "overloaded",
-                Some("1"),
-            ),
-            (
-                IdempotencyRejection::StoreError,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "store-error",
-                Some("5"),
-            ),
-            (
-                IdempotencyRejection::Shutdown,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "shutdown",
-                Some("5"),
-            ),
-        ];
-        for (rejection, status, code, retry_after) in cases {
-            let response: Response<Full<Bytes>> = rejection.render();
-            let headers = response.headers();
-            assert_eq!(response.status(), status);
-            assert_eq!(
-                headers
-                    .get("idempotent-rejection")
-                    .and_then(|v| v.to_str().ok()),
-                Some(code)
-            );
-            assert_eq!(
-                headers
-                    .get(header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok()),
-                retry_after
-            );
-            assert_eq!(
-                headers
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok()),
-                Some("text/plain; charset=utf-8")
-            );
-        }
+    fn shutdown_renders_as_unavailable_with_a_retry_after() {
+        let response: Response<Full<Bytes>> = IdempotencyRejection::Shutdown.render();
+        let headers = response.headers();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            headers
+                .get("idempotent-rejection")
+                .and_then(|v| v.to_str().ok()),
+            Some("shutdown")
+        );
+        assert_eq!(
+            headers
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
     }
 }

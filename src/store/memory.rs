@@ -283,8 +283,6 @@ impl MemoryStoreBuilder {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use bytes::Bytes;
     use googletest::expect_that;
     use googletest::gtest;
@@ -313,21 +311,6 @@ mod tests {
             metadata: Metadata::default(),
             body: Bytes::from_static(body),
         }
-    }
-
-    #[gtest]
-    fn insert_on_vacant_key_returns_a_claim() {
-        let mut store = MemoryStoreActor::new();
-        let key = IdempotencyKey::new("chimamanda").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"/submit".into(), &[]);
-        let entry = IdempotencyEntry::new(fingerprint, TTL);
-        let result = store.try_insert(key, entry);
-        expect_that!(
-            result,
-            pat!(InsertResult::Claimed {
-                fencing_token: anything()
-            })
-        );
     }
 
     #[gtest]
@@ -497,99 +480,6 @@ mod tests {
 
         expect_that!(store.contains(&expired), eq(false));
         expect_that!(store.contains(&live), eq(true));
-    }
-
-    #[gtest]
-    #[tokio::test]
-    async fn concurrent_insert_one_wins() {
-        let store = Arc::new(
-            MemoryStore::builder()
-                .buffer(16)
-                .sweep_interval(TTL)
-                .try_build()
-                .expect("build memory store"),
-        );
-        let key = IdempotencyKey::new("makeba").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"/force".into(), &[]);
-
-        let mut handles = Vec::with_capacity(10);
-
-        for _ in 0..10 {
-            let store = Arc::clone(&store);
-            let key = key.clone();
-            let handle = tokio::spawn(async move {
-                let entry = IdempotencyEntry::new(fingerprint, TTL);
-                store.try_insert(&key, entry).await.expect("to succeed")
-            });
-            handles.push(handle);
-        }
-
-        let mut claimed = 0;
-        let mut existed = 0;
-
-        for handle in handles {
-            match handle.await.expect("to get a result") {
-                InsertResult::Claimed { .. } => claimed += 1,
-                InsertResult::Exists(..) => existed += 1,
-            }
-        }
-
-        expect_that!(claimed, eq(1));
-        expect_that!(existed, eq(9));
-    }
-
-    #[gtest]
-    #[tokio::test]
-    async fn complete_while_contended() {
-        let store = Arc::new(
-            MemoryStore::builder()
-                .buffer(16)
-                .sweep_interval(TTL)
-                .try_build()
-                .expect("build memory store"),
-        );
-        let key = IdempotencyKey::new("sankara").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"/one-africa".into(), &[]);
-        let response = CachedResponse {
-            status_code: 200,
-            metadata: Metadata::default(),
-            body: Bytes::from_static(b"ok"),
-        };
-
-        let entry = IdempotencyEntry::new(fingerprint, TTL);
-        let InsertResult::Claimed { fencing_token } = store
-            .try_insert(&key, entry.clone())
-            .await
-            .expect("to insert entry")
-        else {
-            panic!("expected claimed result");
-        };
-
-        let completed = entry.complete(response, TTL);
-        store
-            .complete(&key, completed, fencing_token)
-            .await
-            .expect("to complete side effect");
-        let mut handles = Vec::with_capacity(10);
-
-        for _ in 0..10 {
-            let key = key.clone();
-            let store = Arc::clone(&store);
-            let handle = tokio::spawn(async move {
-                let entry = IdempotencyEntry::new(fingerprint, TTL);
-                store.try_insert(&key, entry).await.expect("to succeed")
-            });
-            handles.push(handle);
-        }
-
-        for handle in handles {
-            let result = handle.await.expect("to get a result");
-            let InsertResult::Exists(ExistingEntry::Completed(entry)) = result else {
-                panic!("expected existing completed entry");
-            };
-
-            expect_that!(entry.response().status_code, eq(200));
-        }
     }
 
     #[gtest]

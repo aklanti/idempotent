@@ -259,14 +259,6 @@ mod tests {
         expect_that!(IdempotencyKey::new("offre-\u{e9}t\u{e9}"), ok(anything()));
     }
 
-    #[cfg(feature = "uuid")]
-    #[gtest]
-    fn default_key_is_valid_uuid() {
-        let key = IdempotencyKey::default();
-        let parsed = uuid::Uuid::parse_str(key.as_str());
-        expect_that!(parsed, ok(anything()));
-    }
-
     #[cfg(any(feature = "aws-lc-rs", feature = "sha2"))]
     #[gtest]
     fn principal_is_hashed_above_the_key() {

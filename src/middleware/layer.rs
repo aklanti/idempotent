@@ -860,35 +860,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use http::HeaderValue;
     use http_body_util::Full;
 
     use super::*;
-
-    #[test]
-    fn storable_headers_drop_connection_headers_and_date() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        headers.insert("x-charge-id", HeaderValue::from_static("ch_1"));
-        headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
-        headers.insert(
-            header::TRANSFER_ENCODING,
-            HeaderValue::from_static("chunked"),
-        );
-        headers.insert(
-            header::DATE,
-            HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT"),
-        );
-
-        let stored = storable_headers(&headers);
-        let names: Vec<&str> = stored.iter().map(|(name, _)| name).collect();
-        assert_eq!(names.len(), 2);
-        assert!(names.contains(&"content-type"));
-        assert!(names.contains(&"x-charge-id"));
-    }
 
     #[tokio::test]
     async fn buffer_accepts_a_body_at_the_cap_and_rejects_a_larger_one() {

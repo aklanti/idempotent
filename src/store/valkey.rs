@@ -479,7 +479,7 @@ mod tests {
         };
         let first = store.try_insert(&key, entry.clone()).await;
         let InsertResult::Claimed { fencing_token } = first.expect("a result") else {
-            return;
+            panic!("expected a fresh claim");
         };
 
         let duplicate = store.try_insert(&key, entry.clone()).await;
