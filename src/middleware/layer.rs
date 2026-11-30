@@ -196,7 +196,7 @@ impl<S> IdempotencyLayer<S, PrincipalUnset> {
     /// [`IdempotencyKey::with_principal`] builds the key the store uses, which leaves the
     /// client 222 bytes. A hook that returns nothing, or an empty string, rejects the request
     /// with 400.
-    #[cfg(any(feature = "aws-lc-rs", feature = "sha2"))]
+    #[cfg(feature = "aws-lc-rs")]
     pub fn principal<F>(self, hook: F) -> IdempotencyLayer<S, PrincipalSet>
     where
         F: Fn(&Parts) -> Option<String> + Send + Sync + 'static,
@@ -1194,7 +1194,7 @@ mod service_tests {
         assert_eq!(handler.runs(), 0);
     }
 
-    #[cfg(any(feature = "aws-lc-rs", feature = "sha2"))]
+    #[cfg(feature = "aws-lc-rs")]
     #[tokio::test]
     async fn keys_do_not_collide_across_principals() {
         let store = store();
