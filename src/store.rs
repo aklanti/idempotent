@@ -73,8 +73,8 @@ pub trait IdempotencyStore: Send + Sync + 'static {
     /// let OwnedClaimOutcome::Claimed(guard) = outcome else {
     ///     return Ok(());
     /// };
-    /// // Drop the guard to free the key, or leave it to the lease.
-    /// guard.leave();
+    /// // Nothing ran, and the key can be freed.
+    /// guard.release().await?;
     /// # Ok(())
     /// # }
     /// ```

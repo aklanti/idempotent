@@ -58,10 +58,6 @@ const WIRE_VERSION: u8 = WireVersion::V1 as u8;
 impl TryFrom<&[u8]> for WireEntry {
     type Error = ValkeyError;
 
-    #[cfg_attr(
-        feature = "tracing",
-        tracing::instrument(name = "WireEntry::try_from", skip(bytes), err(Display))
-    )]
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
         let (&version, payload) = bytes
             .split_first()
@@ -78,10 +74,6 @@ impl TryFrom<&[u8]> for WireEntry {
 impl TryFrom<WireEntry> for ExistingEntry {
     type Error = ValkeyError;
 
-    #[cfg_attr(
-        feature = "tracing",
-        tracing::instrument(name = "ExistingEntry::try_from", err(Display))
-    )]
     fn try_from(wire: WireEntry) -> Result<Self, ValkeyError> {
         match wire.status {
             WireStatus::Processing => {

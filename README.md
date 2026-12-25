@@ -127,7 +127,7 @@ Returning `Json(value)` from the side effect does the same thing without the bui
 
 ### Owned claims
 
-`claim_owned` returns a builder whose futures own a clone of the store and the key, so a claim can live in a struct, move into a spawned task, or run on another runtime. Dropping an owned claim mid side effect frees the key at once. A failed side effect leaves it to expire, as on the borrowing path, and `leave` keeps it deliberately.
+`claim_owned` returns a builder whose futures own a clone of the store and the key, so a claim can live in a struct, move into a spawned task, or run on another runtime. Dropping a claim, owned or borrowed, leaves it in place until its lease expires, because the side effect may have run. When nothing ran, `release` on the guard frees the key at once.
 
 ```rust
 use std::time::Duration;
@@ -152,7 +152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await??;
 
     if let OwnedClaimOutcome::Claimed(guard) = claimed {
-        guard.leave();
+        guard.release().await?;
     }
     Ok(())
 }

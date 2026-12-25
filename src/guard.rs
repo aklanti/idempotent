@@ -1,8 +1,6 @@
-//! Borrowed and owned claim guards for cancellation-safe completion.
+//! Borrowed and owned claim guards.
 use std::convert::Infallible;
 use std::time::Duration;
-
-use tokio::runtime::Handle;
 
 use crate::CachedResponse;
 use crate::FencedOutcome;
@@ -16,6 +14,8 @@ use crate::fencing_token::FencingToken;
 use crate::fencing_token::Rejection;
 
 /// A borrowed handle to a claimed key.
+///
+/// Dropping it leaves the claim in place until its lease expires.
 pub struct ClaimGuard<'a, S: IdempotencyStore> {
     store: &'a S,
     key: &'a IdempotencyKey,
@@ -84,10 +84,21 @@ impl<S: IdempotencyStore> ClaimGuard<'_, S> {
         self.claim().complete(response, completed_ttl).await
     }
 
+    /// Consumes the guard and frees the key, and a retry can run the side effect at once.
+    ///
+    /// Use it only when the side effect did not run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store operation fails.
+    pub async fn release(self) -> Result<FencedOutcome, S::Error> {
+        self.claim().release().await
+    }
+
     /// Renews the lease every half lease until the ceiling or a lost lease, then waits forever.
     ///
-    /// A store error is logged and the renewal continues. A zero lease is not renewed. Dropping
-    /// the future mid touch is safe.
+    /// A failed renewal is logged and tried again before the lease ends. A zero lease is not
+    /// renewed. Dropping the future mid touch is safe.
     pub async fn keep_alive(&self, lease: Duration, ceiling: Duration) -> Infallible {
         self.claim().keep_alive(lease, ceiling).await
     }
@@ -108,28 +119,17 @@ impl<S: IdempotencyStore> ClaimGuard<'_, S> {
 
 /// An owned claim handle that can outlive the current stack frame.
 ///
-/// If it is dropped before [`complete`](Self::complete) or [`leave`](Self::leave) runs, a
-/// detached task frees the claim, and a retry can re-run the side effect. Dropped during
-/// `complete`, it leaves the claim in place, since the store may or may not have applied the
-/// write.
-///
-/// The TTL expiry is the fallback when that task cannot be spawned.
-pub struct OwnedClaimGuard<S: IdempotencyStore + Clone> {
+/// Dropping it leaves the claim in place until its lease expires.
+pub struct OwnedClaimGuard<S: IdempotencyStore> {
     store: S,
     key: IdempotencyKey,
     fencing_token: FencingToken,
     entry: IdempotencyEntry<Processing>,
-    handle: Handle,
-    recover_on_drop: bool,
 }
 
-impl<S: IdempotencyStore + Clone> OwnedClaimGuard<S> {
+impl<S: IdempotencyStore> OwnedClaimGuard<S> {
     /// Creates an owned claim guard.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called outside a Tokio runtime.
-    pub(crate) fn new(
+    pub(crate) const fn new(
         store: S,
         key: IdempotencyKey,
         fencing_token: FencingToken,
@@ -140,8 +140,6 @@ impl<S: IdempotencyStore + Clone> OwnedClaimGuard<S> {
             key,
             fencing_token,
             entry,
-            handle: Handle::current(),
-            recover_on_drop: true,
         }
     }
 
@@ -179,77 +177,30 @@ impl<S: IdempotencyStore + Clone> OwnedClaimGuard<S> {
     ///
     /// Returns an error if the store operation fails.
     pub async fn complete(
-        mut self,
+        self,
         response: CachedResponse,
         completed_ttl: Duration,
     ) -> Result<FencedOutcome, S::Error> {
-        self.recover_on_drop = false;
         self.claim().complete(response, completed_ttl).await
     }
 
-    /// Consumes the guard and leaves the claim in place until its lease expires.
+    /// Consumes the guard and frees the key, and a retry can run the side effect at once.
     ///
-    /// Use it when the side effect's outcome is unknown. A retry cannot re-run it before
-    /// the lease ends.
-    pub fn leave(mut self) {
-        self.recover_on_drop = false;
+    /// Use it only when the side effect did not run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store operation fails.
+    pub async fn release(self) -> Result<FencedOutcome, S::Error> {
+        self.claim().release().await
     }
 
     /// Renews the lease every half lease until the ceiling or a lost lease, then waits forever.
     ///
-    /// A store error is logged and the renewal continues. A zero lease is not renewed. Dropping
-    /// the future mid touch is safe.
+    /// A failed renewal is logged and tried again before the lease ends. A zero lease is not
+    /// renewed. Dropping the future mid touch is safe.
     pub async fn keep_alive(&self, lease: Duration, ceiling: Duration) -> Infallible {
         self.claim().keep_alive(lease, ceiling).await
-    }
-
-    /// Caches the response, and claims the key again if this claim was lost.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a store operation fails.
-    pub(crate) async fn cache(
-        mut self,
-        response: CachedResponse,
-        completed_ttl: Duration,
-    ) -> Result<CacheOutcome, S::Error> {
-        self.recover_on_drop = false;
-        self.claim().cache(response, completed_ttl).await
-    }
-}
-
-impl<S: IdempotencyStore + Clone> Drop for OwnedClaimGuard<S> {
-    fn drop(&mut self) {
-        if !self.recover_on_drop {
-            return;
-        }
-        let store = self.store.clone();
-        let key = self.key.clone();
-        let token = self.fencing_token;
-
-        #[cfg(feature = "tracing")]
-        tracing::warn!(key = %key, "claim dropped without completion, recovering");
-        #[cfg(feature = "tracing")]
-        let recovery_span = tracing::debug_span!("claim_recovery", key = %key);
-        // Correlate the detached recovery back to the span that dropped the guard.
-        #[cfg(feature = "tracing")]
-        recovery_span.follows_from(tracing::Span::current());
-
-        let recovery = async move {
-            let result = store.remove(&key, token).await;
-            #[cfg(feature = "tracing")]
-            match &result {
-                Ok(outcome) => tracing::debug!(?outcome, "recovered dropped claim"),
-                Err(error) => tracing::warn!(%error, "failed to recover dropped claim"),
-            }
-            #[cfg(not(feature = "tracing"))]
-            let _ = result;
-        };
-
-        #[cfg(feature = "tracing")]
-        let recovery = tracing::Instrument::instrument(recovery, recovery_span);
-
-        self.handle.spawn(recovery);
     }
 }
 
@@ -303,6 +254,11 @@ impl<S: IdempotencyStore> Claim<'_, S> {
         self.store
             .complete(self.key, entry, self.fencing_token)
             .await
+    }
+
+    /// Frees the key.
+    async fn release(self) -> Result<FencedOutcome, S::Error> {
+        self.store.remove(self.key, self.fencing_token).await
     }
 
     /// Renews the lease every half lease until the ceiling or a lost lease, then waits forever.
@@ -364,6 +320,8 @@ impl<S: IdempotencyStore> Claim<'_, S> {
 }
 
 /// Renews the lease every half lease until the ceiling or a lost lease, then waits forever.
+///
+/// A renewal that fails or takes too long is tried again after a quarter of that interval.
 async fn renew<F, Fut, E>(
     mut touch: F,
     key: &IdempotencyKey,
@@ -379,21 +337,29 @@ where
     let _ = key;
     let interval = lease / 2;
     if !interval.is_zero() {
+        let retry = interval / 4;
         let renewals = async {
+            let mut delay = interval;
             loop {
-                tokio::time::sleep(interval).await;
-                match touch(lease).await {
-                    Ok(FencedOutcome::Applied) => {}
-                    Ok(FencedOutcome::Rejected(_lost)) => {
+                tokio::time::sleep(delay).await;
+                delay = match tokio::time::timeout(retry, touch(lease)).await {
+                    Ok(Ok(FencedOutcome::Applied)) => interval,
+                    Ok(Ok(FencedOutcome::Rejected(_lost))) => {
                         #[cfg(feature = "tracing")]
                         tracing::warn!(key = %key, rejection = ?_lost, "the processing lease was lost");
                         return;
                     }
-                    Err(_error) => {
+                    Ok(Err(_error)) => {
                         #[cfg(feature = "tracing")]
                         tracing::warn!(key = %key, error = %_error, "failed to renew the processing lease");
+                        retry
                     }
-                }
+                    Err(_elapsed) => {
+                        #[cfg(feature = "tracing")]
+                        tracing::warn!(key = %key, "renewing the processing lease timed out");
+                        retry
+                    }
+                };
             }
         };
         if tokio::time::timeout(ceiling, renewals).await.is_err() {
@@ -408,47 +374,65 @@ where
 mod tests {
     use std::time::Duration;
 
-    use crate::IdempotencyEntry;
+    use tokio::time::Instant;
+
+    use super::renew;
+    use crate::FencedOutcome;
     use crate::IdempotencyKey;
     use crate::IdempotencyStore;
-    use crate::InsertResult;
     use crate::claim::OwnedClaimOutcome;
-    use crate::fingerprint::DefaultFingerprintStrategy;
-    use crate::fingerprint::FingerprintStrategy;
     use crate::store::memory::MemoryStore;
 
     const TTL: Duration = Duration::from_secs(60);
 
     #[tokio::test]
-    async fn dropped_owned_guard_frees_the_key() {
+    async fn released_guard_frees_key() {
         let store = MemoryStore::builder()
             .try_build()
             .expect("build memory store");
-        let key = IdempotencyKey::new("dropped").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"POST /charges".into(), b"{}");
+        let key = IdempotencyKey::new("released").expect("valid key");
+        let claim = || {
+            store
+                .claim_owned(key.clone(), TTL)
+                .fingerprint("POST /charges", b"{}")
+                .try_insert()
+        };
 
-        let outcome = store
-            .claim_owned(key.clone(), TTL)
-            .fingerprint("POST /charges", b"{}")
-            .try_insert()
-            .await
-            .expect("claim");
-        let OwnedClaimOutcome::Claimed(guard) = outcome else {
+        let OwnedClaimOutcome::Claimed(guard) = claim().await.expect("claim") else {
             panic!("expected a fresh claim");
         };
-        drop(guard);
+        guard.release().await.expect("release");
 
-        // Recovery runs on a detached task; give it a bounded chance to land, well inside the TTL.
-        for _ in 0..100 {
-            let attempt = store
-                .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
-                .await
-                .expect("insert");
-            match attempt {
-                InsertResult::Claimed { .. } => return,
-                InsertResult::Exists(_) => tokio::time::sleep(Duration::from_millis(10)).await,
-            }
-        }
-        panic!("the dropped claim was never freed");
+        let retry = claim().await.expect("claim again");
+        assert!(matches!(retry, OwnedClaimOutcome::Claimed(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_renewal_is_retried_before_lease_ends() {
+        let key = IdempotencyKey::new("flaky").expect("valid key");
+        let start = Instant::now();
+        let mut touches = Vec::new();
+
+        let renewal = renew(
+            |_ttl| {
+                touches.push(start.elapsed());
+                let failed = touches.len() == 1;
+                async move {
+                    if failed {
+                        Err("the store is down")
+                    } else {
+                        Ok(FencedOutcome::Applied)
+                    }
+                }
+            },
+            &key,
+            TTL,
+            TTL,
+        );
+        tokio::time::timeout(TTL, renewal)
+            .await
+            .expect_err("a renewal never returns");
+
+        assert!(touches.get(1).is_some_and(|retried| *retried < TTL));
     }
 }

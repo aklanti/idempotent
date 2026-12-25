@@ -510,7 +510,7 @@ where
 
     if declines_caching(response.headers()) {
         outcome("declined");
-        match settings.store.remove(&key, guard.fencing_token()).await {
+        match guard.release().await {
             Ok(FencedOutcome::Applied) => {
                 #[cfg(feature = "tracing")]
                 tracing::info!("handler declined caching, claim released");

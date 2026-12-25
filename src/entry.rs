@@ -2,6 +2,7 @@
 //!
 //! These types are storage-agnostic and hold no timestamp or persistence concerns.
 use std::convert::Infallible;
+use std::fmt;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -78,8 +79,10 @@ impl IdempotencyEntry<Completed> {
 }
 
 /// A cached response for a completed idempotency entry.
+///
+/// Its `Debug` output leaves out the metadata and the body.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CachedResponse {
     /// The status code.
@@ -98,6 +101,15 @@ impl CachedResponse {
             metadata,
             body,
         }
+    }
+}
+
+impl fmt::Debug for CachedResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedResponse")
+            .field("status_code", &self.status_code)
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -240,9 +252,22 @@ mod tests {
 
     use googletest::expect_that;
     use googletest::gtest;
+    use googletest::matchers::contains_substring;
     use googletest::matchers::eq;
+    use googletest::matchers::not;
 
     use super::*;
+
+    #[gtest]
+    fn debug_hides_metadata_and_body() {
+        let mut metadata = Metadata::new();
+        metadata.append("set-cookie", Bytes::from_static(b"session=hunter2"));
+        let response = CachedResponse::new(201, metadata, Bytes::from_static(b"issued-credential"));
+
+        let printed = format!("{response:?}");
+        expect_that!(printed, not(contains_substring("hunter2")));
+        expect_that!(printed, not(contains_substring("issued-credential")));
+    }
 
     #[gtest]
     fn complete_keeps_fingerprint_and_takes_completed_ttl() {

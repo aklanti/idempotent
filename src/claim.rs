@@ -88,7 +88,8 @@ impl<'store, S: IdempotencyStore, State> ClaimBuilder<'store, S, State> {
     /// Renews the processing lease while the side effect runs, up to the given ceiling.
     ///
     /// After the ceiling the lease lapses, and the next attempt can take the key. A completion
-    /// that comes later still caches its response while the key is free.
+    /// that comes later still caches its response while the key is free. A side effect that blocks
+    /// its thread also blocks the renewal.
     pub const fn keep_alive(mut self, ceiling: Duration) -> Self {
         self.keep_alive = Some(ceiling);
         self
@@ -126,9 +127,7 @@ impl<'store, S: IdempotencyStore> ClaimBuilder<'store, S, WithFingerprint> {
     /// took it, the outcome is [`Fenced`](ExecutionOutcome::Fenced).
     ///
     /// Dropping the returned future before it completes leaves the claim in place until the
-    /// processing TTL expires. For a future that frees the claim when dropped, use
-    /// [`claim_owned`](IdempotencyStore::claim_owned). A failed side effect leaves the claim to
-    /// expire on both paths.
+    /// processing TTL expires. A failed side effect leaves it to expire as well.
     ///
     /// When the store fails after the side effect ran, the error contains the response it produced.
     ///
@@ -261,7 +260,7 @@ impl<'store, S: IdempotencyStore> JsonClaimBuilder<'store, S> {
 /// # Ok(())
 /// # }
 /// ```
-pub struct OwnedClaimBuilder<S: IdempotencyStore + Clone, State = NoFingerprint> {
+pub struct OwnedClaimBuilder<S: IdempotencyStore, State = NoFingerprint> {
     store: S,
     key: IdempotencyKey,
     processing_ttl: Duration,
@@ -269,7 +268,7 @@ pub struct OwnedClaimBuilder<S: IdempotencyStore + Clone, State = NoFingerprint>
     state: State,
 }
 
-impl<S: IdempotencyStore + Clone> OwnedClaimBuilder<S, NoFingerprint> {
+impl<S: IdempotencyStore> OwnedClaimBuilder<S, NoFingerprint> {
     pub(crate) const fn new(store: S, key: IdempotencyKey, processing_ttl: Duration) -> Self {
         Self {
             store,
@@ -307,28 +306,25 @@ impl<S: IdempotencyStore + Clone> OwnedClaimBuilder<S, NoFingerprint> {
     }
 }
 
-impl<S: IdempotencyStore + Clone, State> OwnedClaimBuilder<S, State> {
+impl<S: IdempotencyStore, State> OwnedClaimBuilder<S, State> {
     /// Renews the processing lease while the side effect runs, up to the given ceiling.
     ///
     /// After the ceiling the lease lapses, and the next attempt can take the key. A completion
-    /// that comes later still caches its response while the key is free.
+    /// that comes later still caches its response while the key is free. A side effect that blocks
+    /// its thread also blocks the renewal.
     pub const fn keep_alive(mut self, ceiling: Duration) -> Self {
         self.keep_alive = Some(ceiling);
         self
     }
 }
 
-impl<S: IdempotencyStore + Clone> OwnedClaimBuilder<S, WithFingerprint> {
+impl<S: IdempotencyStore> OwnedClaimBuilder<S, WithFingerprint> {
     /// Claims the key, returning an [`OwnedClaimGuard`] on success or the entry that already
     /// exists.
     ///
     /// # Errors
     ///
     /// Returns an error if the store operation fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if polled outside a Tokio runtime.
     pub async fn try_insert(self) -> Result<OwnedClaimOutcome<S>, S::Error> {
         let WithFingerprint(fingerprint) = self.state;
         let entry = IdempotencyEntry::new(fingerprint, self.processing_ttl);
@@ -348,22 +344,13 @@ impl<S: IdempotencyStore + Clone> OwnedClaimBuilder<S, WithFingerprint> {
     /// retry.
     ///
     /// Behaves as [`ClaimBuilder::execute_or_replay`], except that the returned future owns its
-    /// store and key. It can move across tasks and runtimes, and dropping it while the side
-    /// effect runs frees the claim at once.
-    ///
-    /// When the side effect fails, the claim is left to expire, as on the borrowing path.
-    /// With [`keep_alive`](Self::keep_alive) set, the processing lease is renewed while the side
-    /// effect runs.
+    /// store and key, and can move across tasks and runtimes.
     ///
     /// When the store fails after the side effect ran, the error contains the response it produced.
     ///
     /// # Errors
     ///
     /// Returns an error if the side effect fails, or if a store operation fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if polled outside a Tokio runtime.
     pub async fn execute_or_replay<Response, F, Fut>(
         self,
         completed_ttl: Duration,
@@ -374,42 +361,19 @@ impl<S: IdempotencyStore + Clone> OwnedClaimBuilder<S, WithFingerprint> {
         F: FnOnce(FencingToken) -> Fut,
         Fut: Future<Output = Result<Response, Box<dyn std::error::Error + Send + Sync>>>,
     {
-        let keep_alive = self.keep_alive;
-        let processing_ttl = self.processing_ttl;
-        match self.try_insert().await.map_err(ExecutionError::Store)? {
-            OwnedClaimOutcome::Claimed(guard) => {
-                let value = match run_with_renewal(
-                    side_effect(guard.fencing_token()),
-                    keep_alive.map(|ceiling| guard.keep_alive(processing_ttl, ceiling)),
-                )
-                .await
-                {
-                    Ok(value) => value,
-                    Err(error) => {
-                        guard.leave();
-                        return Err(ExecutionError::SideEffect(error));
-                    }
-                };
-                let encoded = match value.to_response() {
-                    Ok(encoded) => encoded,
-                    Err(error) => {
-                        guard.leave();
-                        return Err(ExecutionError::Payload(error.into()));
-                    }
-                };
-                let cached = guard.cache(encoded.clone(), completed_ttl).await;
-                cached_outcome(cached, value, encoded)
-            }
-            OwnedClaimOutcome::Exists {
-                existing,
-                fingerprint,
-            } => replayed(existing.replay(fingerprint)),
-        }
+        let claim = ClaimBuilder {
+            store: &self.store,
+            key: &self.key,
+            processing_ttl: self.processing_ttl,
+            keep_alive: self.keep_alive,
+            state: self.state,
+        };
+        claim.execute_or_replay(completed_ttl, side_effect).await
     }
 }
 
 #[cfg(feature = "json")]
-impl<S: IdempotencyStore + Clone> OwnedClaimBuilder<S, WithFingerprint> {
+impl<S: IdempotencyStore> OwnedClaimBuilder<S, WithFingerprint> {
     /// Takes a side effect that returns a value, cached as JSON in the response body.
     ///
     /// The same as returning [`Json`] from the side effect, without the wrapper at either end.
@@ -420,12 +384,12 @@ impl<S: IdempotencyStore + Clone> OwnedClaimBuilder<S, WithFingerprint> {
 
 /// A builder for an owned claim whose side effect produces a value rather than a response.
 #[cfg(feature = "json")]
-pub struct OwnedJsonClaimBuilder<S: IdempotencyStore + Clone> {
+pub struct OwnedJsonClaimBuilder<S: IdempotencyStore> {
     claim: OwnedClaimBuilder<S, WithFingerprint>,
 }
 
 #[cfg(feature = "json")]
-impl<S: IdempotencyStore + Clone> OwnedJsonClaimBuilder<S> {
+impl<S: IdempotencyStore> OwnedJsonClaimBuilder<S> {
     /// Renews the processing lease while the side effect runs, up to the given ceiling.
     ///
     /// After the ceiling the lease lapses, and the next attempt can take the key.
@@ -438,18 +402,13 @@ impl<S: IdempotencyStore + Clone> OwnedJsonClaimBuilder<S> {
     /// Claims the key and runs the side effect, or replays the cached value on a matching retry.
     ///
     /// Behaves as [`JsonClaimBuilder::execute_or_replay`], except that the returned future owns
-    /// its store and key. It can move across tasks and runtimes, and dropping it while the side
-    /// effect runs frees the claim at once.
+    /// its store and key, and can move across tasks and runtimes.
     ///
     /// When the store fails after the side effect ran, the error contains the response it produced.
     ///
     /// # Errors
     ///
     /// Returns an error if the side effect fails, or if a store operation fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if polled outside a Tokio runtime.
     pub async fn execute_or_replay<T, F, Fut>(
         self,
         completed_ttl: Duration,
@@ -484,7 +443,7 @@ pub enum ClaimOutcome<'store, S: IdempotencyStore> {
 }
 
 /// Owned [`ClaimOutcome`] returned by [`OwnedClaimBuilder::try_insert`].
-pub enum OwnedClaimOutcome<S: IdempotencyStore + Clone> {
+pub enum OwnedClaimOutcome<S: IdempotencyStore> {
     /// The key was claimed.
     Claimed(OwnedClaimGuard<S>),
     /// The key is already taken.
@@ -866,6 +825,33 @@ mod tests {
             })
             .await;
         assert!(matches!(failed, Err(ExecutionError::SideEffect(_))));
+
+        let held = store
+            .claim(&key, PROCESSING_TTL)
+            .fingerprint(OPERATION, b"{}")
+            .try_insert()
+            .await
+            .expect("claim");
+        assert!(matches!(held, ClaimOutcome::Exists { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_owned_execution_keeps_claim() {
+        let store = memory_store();
+        let key = IdempotencyKey::new("cancelled").expect("valid key");
+
+        let execution = store
+            .claim_owned(key.clone(), PROCESSING_TTL)
+            .fingerprint(OPERATION, b"{}")
+            .execute_or_replay(COMPLETED_TTL, |_token| async move {
+                tokio::time::sleep(PROCESSING_TTL).await;
+                Ok(created(b"cancelled"))
+            });
+        tokio::time::timeout(Duration::from_secs(1), execution)
+            .await
+            .expect_err("the side effect outlasts the timeout");
+        // Lets any spawned task run before the key is read.
+        tokio::time::sleep(Duration::from_secs(1)).await;
 
         let held = store
             .claim(&key, PROCESSING_TTL)
