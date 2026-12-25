@@ -198,7 +198,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 |---|---|---|
 | a running request | the same | `InFlight`: send 409 and let the client retry later |
 | a cached response | the same | `Replayed`: return the cached response |
-| either | different | `FingerprintMismatch`: send 400, the key was reused for another request |
+| either | different | `FingerprintMismatch`: send 422, the key was reused for another request |
 
 ### Choosing keys and leases
 
@@ -237,7 +237,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Using the middleware
 
-With the `middleware` feature, `IdempotencyLayer` wraps any Tower service over `http` types, and with `axum` it goes straight into `Router::layer`. A request with an idempotency-key header runs once and replays after. A retry while the first request runs gets 409, and a key reused with a different body gets 400. Handlers run to completion in their own tasks, so a client that disconnects cannot cancel one mid side effect.
+With the `middleware` feature, `IdempotencyLayer` wraps a Tower service over `http` types whose bodies have `Bytes` data, and with `axum` it goes straight into `Router::layer`. A request with an idempotency-key header runs once and replays after. A retry while the first request runs gets 409, and a key reused with a different body gets 422. Handlers run to completion in their own tasks, so a client that disconnects cannot cancel one mid side effect.
 
 ```rust,no_run
 use axum::Router;

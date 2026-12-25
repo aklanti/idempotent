@@ -12,9 +12,12 @@ use crate::Error;
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum IdempotencyRejection {
-    /// The request body is larger than the buffer cap.
-    #[error("request body exceeds the idempotency buffer limit")]
+    /// The request body exceeds the buffer cap, or a limit set outside the layer.
+    #[error("the request body is too large")]
     BodyTooLarge,
+    /// The request has more than one idempotency-key header.
+    #[error("this request has more than one idempotency key")]
+    DuplicateKey,
     /// The key came with a request that differs from its first one.
     #[error("this idempotency key was already used with a different request")]
     FingerprintMismatch,
@@ -55,11 +58,12 @@ impl IdempotencyRejection {
     pub const fn status(&self) -> StatusCode {
         match self {
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::FingerprintMismatch
+            Self::DuplicateKey
             | Self::InvalidKey(_)
             | Self::MissingKey
             | Self::MissingPrincipal
             | Self::RequestBodyFailed => StatusCode::BAD_REQUEST,
+            Self::FingerprintMismatch => StatusCode::UNPROCESSABLE_ENTITY,
             Self::InFlight | Self::ResponseNotCached => StatusCode::CONFLICT,
             Self::Overloaded | Self::Shutdown | Self::StoreError => StatusCode::SERVICE_UNAVAILABLE,
             Self::ResponseBodyFailed => StatusCode::INTERNAL_SERVER_ERROR,
@@ -70,6 +74,7 @@ impl IdempotencyRejection {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::BodyTooLarge => "body-too-large",
+            Self::DuplicateKey => "duplicate-key",
             Self::FingerprintMismatch => "fingerprint-mismatch",
             Self::InFlight => "in-flight",
             Self::InvalidKey(_) => "invalid-key",

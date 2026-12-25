@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::fmt;
+use std::iter;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use http::Request;
 use http::Response;
 use http::StatusCode;
 use http::header;
+use http::header::AsHeaderName;
 use http::request::Parts;
 use http_body::Body;
 use http_body_util::BodyExt;
@@ -27,8 +29,8 @@ use tokio::sync::Semaphore;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
-use tower::Layer;
-use tower::Service;
+use tower_layer::Layer;
+use tower_service::Service;
 
 use super::body::IdempotencyBody;
 use super::rejection::IdempotencyRejection;
@@ -94,14 +96,11 @@ impl<S> Settings<S> {
         &self,
         headers: &HeaderMap,
     ) -> Result<Option<IdempotencyKey>, IdempotencyRejection> {
-        let Some(value) = headers.get(&self.header) else {
-            return if self.require_key {
-                Err(IdempotencyRejection::MissingKey)
-            } else {
-                Ok(None)
-            };
-        };
-        Ok(Some(IdempotencyKey::try_from(value)?))
+        let key = sent_key(headers, &self.header)?;
+        if key.is_none() && self.require_key {
+            return Err(IdempotencyRejection::MissingKey);
+        }
+        Ok(key)
     }
 
     /// Scopes the key to the request's principal when a hook is set.
@@ -122,6 +121,21 @@ impl<S> Settings<S> {
             .try_acquire_owned()
             .map_err(|_| IdempotencyRejection::Overloaded)
     }
+}
+
+/// Reads the key from the given header. A request may have that header only once.
+pub(super) fn sent_key(
+    headers: &HeaderMap,
+    header: impl AsHeaderName,
+) -> Result<Option<IdempotencyKey>, IdempotencyRejection> {
+    let mut values = headers.get_all(header).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(IdempotencyRejection::DuplicateKey);
+    }
+    Ok(Some(IdempotencyKey::try_from(value)?))
 }
 
 /// A layer that handles a request with an idempotency key once and replays it after.
@@ -244,9 +258,9 @@ impl<S, State> IdempotencyLayer<S, State> {
 
     /// Sets the processing lease, the time a claim outlives a worker that died with it.
     ///
-    /// Sixty seconds by default. The lease is renewed while the handler runs and does not
-    /// bound the handler. [`keep_alive`](Self::keep_alive) does. With a zero lease every
-    /// completion is rejected and nothing is cached.
+    /// Sixty seconds by default. The lease is renewed while the handler runs, up to the
+    /// [`keep_alive`](Self::keep_alive) ceiling. Neither stops the handler. With a zero lease
+    /// every completion is rejected and nothing is cached.
     pub const fn processing_ttl(mut self, ttl: Duration) -> Self {
         self.settings.processing_ttl = ttl;
         self
@@ -404,12 +418,9 @@ where
     }
 
     fn call(&mut self, request: Request<ReqBody>) -> Self::Future {
-        let clone = self.inner.clone();
-        let mut inner = std::mem::replace(&mut self.inner, clone);
-
         if request.method().is_safe() {
             return ResponseFuture::passthrough(
-                inner.call(request.map(IdempotencyBody::forwarded)),
+                self.inner.call(request.map(IdempotencyBody::forwarded)),
             );
         }
         let key = match self.settings.client_key(request.headers()) {
@@ -418,7 +429,7 @@ where
                 #[cfg(feature = "tracing")]
                 tracing::trace!("no idempotency key, passing through");
                 return ResponseFuture::passthrough(
-                    inner.call(request.map(IdempotencyBody::forwarded)),
+                    self.inner.call(request.map(IdempotencyBody::forwarded)),
                 );
             }
             Err(rejection) => {
@@ -462,6 +473,8 @@ where
                 return ResponseFuture::rejected(rejection);
             }
         };
+        let clone = self.inner.clone();
+        let inner = std::mem::replace(&mut self.inner, clone);
         let settings = Arc::clone(&self.settings);
         let (gone, waiting) = oneshot::channel();
         let future = handle(settings, inner, parts, body, key, permit, gone);
@@ -692,7 +705,7 @@ fn replay_or_reject<B: From<Bytes>>(reply: ReplayOutcome) -> Response<B> {
         ReplayOutcome::FingerprintMismatch => {
             outcome("mismatch");
             #[cfg(feature = "tracing")]
-            tracing::warn!("the key was reused with a different request, returning 400");
+            tracing::warn!("the key was reused with a different request, returning 422");
             IdempotencyRejection::FingerprintMismatch.render()
         }
     }
@@ -876,11 +889,12 @@ const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 /// Copies the headers worth replaying into [`Metadata`].
 ///
 /// Hop-by-hop headers describe the connection that delivered the response, and the date header
-/// is set afresh by the server, so neither is stored. A cookie is not stored either.
+/// is set afresh by the server, so neither is stored. A cookie is not stored either, nor is a
+/// header the connection header lists.
 fn storable_headers(headers: &HeaderMap) -> Metadata {
     headers
         .iter()
-        .filter(|(name, _)| !is_never_stored(name))
+        .filter(|(name, _)| !is_never_stored(name) && !is_connection_option(headers, name))
         .map(|(name, value)| {
             (
                 name.as_str().to_owned(),
@@ -907,6 +921,16 @@ fn is_never_stored(name: &HeaderName) -> bool {
     .contains(name)
 }
 
+/// Returns `true` if the connection header lists the given header.
+fn is_connection_option(headers: &HeaderMap, name: &HeaderName) -> bool {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|option| option.trim().eq_ignore_ascii_case(name.as_str()))
+}
+
 /// The result of buffering a request body with a size cap.
 enum Buffered {
     /// The body fit within the cap.
@@ -927,9 +951,17 @@ where
 {
     match Limited::new(body, max).collect().await {
         Ok(collected) => Ok(Buffered::Bytes(collected.to_bytes())),
-        Err(error) if error.downcast_ref::<LengthLimitError>().is_some() => Ok(Buffered::TooLarge),
+        Err(error) if is_length_limit(&*error) => Ok(Buffered::TooLarge),
         Err(error) => Err(error),
     }
+}
+
+/// Returns `true` if the error or one of its sources is a length limit.
+fn is_length_limit(error: &(dyn std::error::Error + 'static)) -> bool {
+    iter::successors(Some(error), |&cause| cause.source()).any(|cause| {
+        let limit: Option<&LengthLimitError> = cause.downcast_ref();
+        limit.is_some()
+    })
 }
 
 #[cfg(test)]
@@ -1256,6 +1288,24 @@ mod service_tests {
     }
 
     #[tokio::test]
+    async fn request_with_two_keys_is_rejected() {
+        let handler = Handler::answering(StatusCode::OK, "done");
+        let service = IdempotencyLayer::new(store())
+            .without_principal()
+            .layer(handler.clone());
+        let request = Request::post("/credentials")
+            .header(DEFAULT_HEADER, KEY)
+            .header(DEFAULT_HEADER, "another-key")
+            .body(TestBody::from("{}"))
+            .expect("valid request");
+
+        let Ok(response) = service.oneshot(request).await;
+
+        assert_eq!(rejection(&response), Some("duplicate-key"));
+        assert_eq!(handler.runs(), 0);
+    }
+
+    #[tokio::test]
     async fn safe_method_ignores_key() {
         let handler = Handler::answering(StatusCode::OK, "listed");
         let service = IdempotencyLayer::new(store())
@@ -1460,7 +1510,7 @@ mod service_tests {
             .await;
         let Ok(second) = service.oneshot(post(Some(KEY), r#"{"amount": 2}"#)).await;
 
-        assert_eq!(second.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(second.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(rejection(&second), Some("fingerprint-mismatch"));
         assert_eq!(handler.runs(), 1);
     }
@@ -1538,6 +1588,26 @@ mod service_tests {
         assert!(first.headers().contains_key(header::SET_COOKIE));
         assert!(replayed(&second));
         assert!(!second.headers().contains_key(header::SET_COOKIE));
+    }
+
+    #[tokio::test]
+    async fn replay_omits_headers_listed_by_connection() {
+        let handler = Handler::new(|_| async {
+            Response::builder()
+                .header(header::CONNECTION, "close, X-Hop")
+                .header("x-hop", "1")
+                .body(TestBody::from("done"))
+                .expect("valid response")
+        });
+        let service = IdempotencyLayer::new(store())
+            .without_principal()
+            .layer(handler.clone());
+
+        let Ok(_first) = service.clone().oneshot(post(Some(KEY), "{}")).await;
+        let Ok(second) = service.oneshot(post(Some(KEY), "{}")).await;
+
+        assert!(replayed(&second));
+        assert!(!second.headers().contains_key("x-hop"));
     }
 
     #[tokio::test]

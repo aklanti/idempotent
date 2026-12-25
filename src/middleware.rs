@@ -16,8 +16,12 @@
 //! query, and the body. The key is then claimed. A retry with the same fingerprint gets the
 //! cached response with idempotent-replayed set to true. A retry while the first request still
 //! runs gets 409 with a retry-after of one second. A key reused with a different request gets
-//! 400. Every rejection is plain text with an idempotent-rejection header that contains its code,
+//! 422. Every rejection is plain text with an idempotent-rejection header that contains its code,
 //! listed on [`IdempotencyRejection`].
+//!
+//! The key is the header's value exactly as sent, and a quoted key differs from the same key
+//! without quotes. A request with the header twice gets 400. A buffered body, of a request or a
+//! response, loses its trailers.
 //!
 //! The handler runs in its own task, and a client that disconnects cannot cancel it mid side
 //! effect, and the processing lease is renewed while it runs. Everything the handler returns is

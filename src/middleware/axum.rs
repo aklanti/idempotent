@@ -1,12 +1,13 @@
 //! Integration with axum. The rejection is a response and the key is an extractor.
 
-use axum::body::Body;
-use axum::extract::FromRequestParts;
-use axum::extract::OptionalFromRequestParts;
-use axum::response::IntoResponse;
-use axum::response::Response;
+use axum_core::body::Body;
+use axum_core::extract::FromRequestParts;
+use axum_core::extract::OptionalFromRequestParts;
+use axum_core::response::IntoResponse;
+use axum_core::response::Response;
 use http::request::Parts;
 
+use super::layer;
 use super::layer::DEFAULT_HEADER;
 use super::rejection::IdempotencyRejection;
 use crate::IdempotencyKey;
@@ -24,12 +25,7 @@ fn request_key(parts: &Parts) -> Result<Option<IdempotencyKey>, IdempotencyRejec
     if let Some(key) = resolved {
         return Ok(Some(key.clone()));
     }
-    let sent = parts
-        .headers
-        .get(DEFAULT_HEADER)
-        .map(IdempotencyKey::try_from)
-        .transpose()?;
-    Ok(sent)
+    layer::sent_key(&parts.headers, DEFAULT_HEADER)
 }
 
 /// Extracts the key the layer resolved, scope included.
@@ -71,6 +67,7 @@ mod tests {
     use http::Request;
     use http::StatusCode;
     use http_body_util::BodyExt;
+    use http_body_util::Limited;
     use tower::ServiceExt;
 
     use super::*;
@@ -155,6 +152,18 @@ mod tests {
         let expected = IdempotencyKey::with_principal("did:web:alice.example", key.as_str())
             .expect("a DID is a principal");
         assert_eq!(&body(response).await[..], expected.as_str().as_bytes());
+    }
+
+    #[tokio::test]
+    async fn limited_upload_is_too_large() {
+        let router = Router::new()
+            .route("/credentials", post(|| async { StatusCode::CREATED }))
+            .layer(IdempotencyLayer::new(store()).without_principal());
+        let request = request(Some("cred-offer-123")).map(|body| Body::new(Limited::new(body, 1)));
+
+        let Ok(response) = router.oneshot(request).await;
+
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

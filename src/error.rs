@@ -16,9 +16,14 @@ pub enum Error {
     #[error("scope segment cannot be empty")]
     EmptyScope,
 
-    /// The key exceeds the 255-byte maximum.
-    #[error("idempotency key exceeds 255 bytes (got {0})")]
-    KeyTooLong(usize),
+    /// The key is longer than its maximum, which is lower for a key bound to a principal.
+    #[error("idempotency key exceeds {max} bytes (got {len})")]
+    KeyTooLong {
+        /// The length of the key in bytes.
+        len: usize,
+        /// The longest key accepted, in bytes.
+        max: usize,
+    },
 
     /// The key is not visible ASCII, or contains a reserved separator.
     #[error("idempotency key must be visible ASCII without a reserved separator (':' or '/')")]

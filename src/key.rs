@@ -65,7 +65,10 @@ impl IdempotencyKey {
             return Err(Error::EmptyKey);
         }
         if value.len() > Self::MAX_LEN {
-            return Err(Error::KeyTooLong(value.len()));
+            return Err(Error::KeyTooLong {
+                len: value.len(),
+                max: Self::MAX_LEN,
+            });
         }
         if value.chars().any(Self::is_reserved) {
             return Err(Error::InvalidKey);
@@ -120,9 +123,12 @@ impl IdempotencyKey {
             return Err(Error::EmptyPrincipal);
         }
         let Self(value) = Self::try_new(value)?;
-        let len = Self::PRINCIPAL_LEN + 1 + value.len();
-        if len > Self::MAX_LEN {
-            return Err(Error::KeyTooLong(len));
+        let max = Self::MAX_LEN - Self::PRINCIPAL_LEN - 1;
+        if value.len() > max {
+            return Err(Error::KeyTooLong {
+                len: value.len(),
+                max,
+            });
         }
 
         let hash = principal_hash(principal);
@@ -179,7 +185,10 @@ impl IdempotencyKey {
         }
         let len = self.0.len() + 1 + scope.len();
         if len > Self::MAX_LEN {
-            return Err(Error::KeyTooLong(len));
+            return Err(Error::KeyTooLong {
+                len,
+                max: Self::MAX_LEN,
+            });
         }
         Ok(())
     }
@@ -274,6 +283,7 @@ mod tests {
     use googletest::expect_that;
     use googletest::gtest;
     use googletest::matchers::anything;
+    use googletest::matchers::eq;
     use googletest::matchers::err;
     use googletest::matchers::ok;
     use googletest::matchers::pat;
@@ -289,7 +299,7 @@ mod tests {
     #[gtest]
     fn key_exceeding_max_len_rejected() {
         let result = IdempotencyKey::try_new("x".repeat(u16::MAX as usize));
-        expect_that!(result, err(pat!(Error::KeyTooLong(anything()))));
+        expect_that!(result, err(pat!(Error::KeyTooLong { .. })));
     }
 
     #[gtest]
@@ -353,7 +363,7 @@ mod tests {
         let too_long = IdempotencyKey::with_principal("tenant", "k".repeat(223));
 
         expect_that!(longest, ok(anything()));
-        expect_that!(too_long, err(pat!(Error::KeyTooLong(_))));
+        expect_that!(too_long, err(eq(&Error::KeyTooLong { len: 223, max: 222 })));
     }
 
     #[cfg(feature = "aws-lc-rs")]

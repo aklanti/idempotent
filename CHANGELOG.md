@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Free the key for a response with the new `middleware::Unprocessed` extension, where `cache-control: no-store` freed it; a `no-store` response is cached
 - Free the key for a 401, 425 or 429 response, where it was cached
 - Stop storing and replaying a `set-cookie` header
+- Send 422 for a key reused with a different request, where it was 400
+- Reject a request with two idempotency-key headers with 400, `IdempotencyRejection::DuplicateKey`, where the first one was used
+- Give `Error::KeyTooLong` the fields `len` and `max`; under a principal they are the client key's own length and its limit of 222
 - Replace `IdempotencyLayer::tracker` with `drain`, a future that completes once every request with a key has finished
 - Wrap a service with any request and response body that has `Bytes` data, where both had to implement `From<Bytes>`; the wrapped service receives `Request<IdempotencyBody<_>>` and the layer returns `Response<IdempotencyBody<_>>`
 
@@ -43,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Renew the lease of a guard from `try_insert`, where the builder's `keep_alive` was ignored
 - Write a digest of the key to spans and logs, where the key itself was written
 - Abandon an upload whose response future is dropped before the key is claimed, where its task read on and kept its permit, and reject a request whose declared body is over the cap before a task starts
+- Send 413 for a body over a limit set outside the layer, where it was 400
+- Stop storing the response headers that the `connection` header lists
+- Clone the wrapped service only for a request with a key, where every request paid for a clone
+- Depend on `axum-core`, `tower-layer` and `tower-service` in place of `axum` and `tower`
 - Accept any cap in `IdempotencyLayer::max_in_flight`, where one over the semaphore's maximum panicked
 - Complete the key with a 409, `IdempotencyRejection::ResponseNotCached`, for a response that is streaming, over the cap or fails to read, where the claim lapsed and a later retry ran the handler again
 
