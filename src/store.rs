@@ -40,6 +40,9 @@ pub trait IdempotencyStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<InsertResult, Self::Error>> + Send;
 
     /// Creates a builder for a borrowed claim.
+    ///
+    /// The processing TTL must be much longer than a store round trip. With a zero TTL, two
+    /// requests with one key both run the side effect.
     fn claim<'store>(
         &'store self,
         key: &'store IdempotencyKey,
@@ -55,6 +58,9 @@ pub trait IdempotencyStore: Send + Sync + 'static {
     ///
     /// The builder and the futures it returns own a clone of the store and the key, and
     /// can move across tasks and runtimes.
+    ///
+    /// The processing TTL must be much longer than a store round trip. With a zero TTL, two
+    /// requests with one key both run the side effect.
     ///
     /// # Examples
     ///
