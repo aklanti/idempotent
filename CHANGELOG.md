@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remove the `ToRedisArgs` impl of `Fingerprint`
 - Add `Rejection::AlreadyCompleted`, which `complete` and `touch` report for a claim that already completed, where they reported `KeyExpired`
 - Keep a completed entry on `remove`, which reports `AlreadyCompleted`; `purge` deletes one
+- Replace `keep_alive` on both guards with `run`, which drives the work and renews the lease up to the ceiling set on the builder
+- Add `replay` to `ExecutionOutcome::Fenced`, the outcome a retry gets when another attempt owns the key
 
 ### Fixes
 
@@ -25,10 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cap a TTL at thirty years, where a larger one left a claim without an expiry
 - Try a completion once more after a store error, where one failed write left the response uncached and the retry after the lease ran the side effect again
 - Free a claim in the memory store when nobody received its token
+- Renew the lease of a guard from `try_insert`, where the builder's `keep_alive` was ignored
 
 ### Features
 
 - Re-export `redis` from the `valkey` module
+- Add `complete_or_reclaim` to both guards, with its `CacheOutcome`
 
 ## [3.0.0](https://github.com/aklanti/idempotent/compare/v2.0.0...v3.0.0) - 2026-07-11
 

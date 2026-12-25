@@ -29,6 +29,7 @@ use tower::Layer;
 use tower::Service;
 
 use super::rejection::IdempotencyRejection;
+use crate::CacheOutcome;
 use crate::CachedResponse;
 use crate::ClaimOutcome;
 use crate::FencedOutcome;
@@ -44,7 +45,6 @@ use crate::fencing_token::FencingToken;
 use crate::fingerprint::DefaultFingerprintStrategy;
 use crate::fingerprint::FingerprintStrategy;
 use crate::fingerprint::Operation;
-use crate::guard::CacheOutcome;
 
 /// A boxed error.
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -481,6 +481,7 @@ where
     let claim = settings
         .store
         .claim(&key, settings.processing_ttl)
+        .keep_alive(settings.keep_alive)
         .fingerprint_with(&*settings.strategy, Operation::from(&parts), &bytes);
     let guard = match claim.try_insert().await {
         Ok(ClaimOutcome::Claimed(guard)) => guard,
@@ -497,15 +498,12 @@ where
 
     parts.extensions.insert(key.clone());
     let request = Request::from_parts(parts, ReqBody::from(bytes));
-    let response = tokio::select! {
-        result = inner.call(request) => match result {
-            Ok(response) => response,
-            Err(error) => {
-                outcome("error");
-                return Err(error);
-            }
-        },
-        never = guard.keep_alive(settings.processing_ttl, settings.keep_alive) => match never {},
+    let response = match guard.run(inner.call(request)).await {
+        Ok(response) => response,
+        Err(error) => {
+            outcome("error");
+            return Err(error);
+        }
     };
 
     if declines_caching(response.headers()) {
@@ -552,7 +550,10 @@ where
         metadata: storable_headers(&parts.headers),
         body: bytes.clone(),
     };
-    match guard.cache(cached, settings.completed_ttl).await {
+    match guard
+        .complete_or_reclaim(cached, settings.completed_ttl)
+        .await
+    {
         Ok(CacheOutcome::Cached) => {
             outcome("executed");
             #[cfg(feature = "tracing")]

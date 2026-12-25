@@ -75,7 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The first request claims the key for 30 seconds while the credential is signed, then caches it for a day. Every retry within that day gets the same credential. A retry while the first is still signing gets `InFlight`, and the same key with a different body gets `FingerprintMismatch`. If signing fails, the claim expires and a later retry tries again. `Fenced` is the rare case where the lease lapsed and another request took the key first, so the credential was issued but never cached.
 
-For control over each step, `try_insert` returns a `ClaimGuard` to `touch` while the work runs and to `complete` with the response. For a side effect slower than the processing lease, `keep_alive` on the builder renews the lease while it runs, up to a ceiling. Past the ceiling the lease lapses, so the next attempt can take the key.
+For control over each step, `try_insert` returns a `ClaimGuard`. Its `run` drives the work, `touch` extends the lease by hand, and `complete_or_reclaim` caches the response, claiming the key again if the claim lapsed. For a side effect slower than the processing lease, `keep_alive` on the builder renews the lease while `execute_or_replay` or the guard's `run` drives it, up to a ceiling. Past the ceiling the lease lapses, so the next attempt can take the key.
 
 ### Values instead of responses
 

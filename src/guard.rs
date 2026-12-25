@@ -21,6 +21,7 @@ pub struct ClaimGuard<'a, S: IdempotencyStore> {
     key: &'a IdempotencyKey,
     fencing_token: FencingToken,
     entry: IdempotencyEntry<Processing>,
+    keep_alive: Option<Duration>,
 }
 
 impl<'a, S: IdempotencyStore> ClaimGuard<'a, S> {
@@ -30,12 +31,14 @@ impl<'a, S: IdempotencyStore> ClaimGuard<'a, S> {
         key: &'a IdempotencyKey,
         fencing_token: FencingToken,
         entry: IdempotencyEntry<Processing>,
+        keep_alive: Option<Duration>,
     ) -> Self {
         Self {
             store,
             key,
             fencing_token,
             entry,
+            keep_alive,
         }
     }
 }
@@ -95,20 +98,25 @@ impl<S: IdempotencyStore> ClaimGuard<'_, S> {
         self.claim().release().await
     }
 
-    /// Renews the lease every half lease until the ceiling or a lost lease, then waits forever.
+    /// Runs the work, renewing the lease up to the ceiling set with
+    /// [`keep_alive`](crate::ClaimBuilder::keep_alive) on the builder.
     ///
-    /// A failed renewal is logged and tried again before the lease ends. A zero lease is not
-    /// renewed. Dropping the future mid touch is safe.
-    pub async fn keep_alive(&self, lease: Duration, ceiling: Duration) -> Infallible {
-        self.claim().keep_alive(lease, ceiling).await
+    /// Without a ceiling the lease is not renewed. A failed renewal is logged and tried again
+    /// before the lease ends. Work that blocks its thread also blocks the renewal.
+    pub async fn run<T>(&self, work: impl Future<Output = T>) -> T {
+        self.claim().run(self.keep_alive, work).await
     }
 
-    /// Caches the response, and claims the key again if this claim was lost.
+    /// Consumes the guard and caches the response, claiming the key again if this claim was lost.
+    ///
+    /// If the key is free, the response is cached with the new claim. If another attempt has
+    /// taken it, that attempt keeps it, and the outcome reports what a retry gets. A completion
+    /// that fails with a store error is tried once more.
     ///
     /// # Errors
     ///
     /// Returns an error if a store operation fails.
-    pub(crate) async fn cache(
+    pub async fn complete_or_reclaim(
         self,
         response: CachedResponse,
         completed_ttl: Duration,
@@ -125,6 +133,7 @@ pub struct OwnedClaimGuard<S: IdempotencyStore> {
     key: IdempotencyKey,
     fencing_token: FencingToken,
     entry: IdempotencyEntry<Processing>,
+    keep_alive: Option<Duration>,
 }
 
 impl<S: IdempotencyStore> OwnedClaimGuard<S> {
@@ -134,12 +143,14 @@ impl<S: IdempotencyStore> OwnedClaimGuard<S> {
         key: IdempotencyKey,
         fencing_token: FencingToken,
         entry: IdempotencyEntry<Processing>,
+        keep_alive: Option<Duration>,
     ) -> Self {
         Self {
             store,
             key,
             fencing_token,
             entry,
+            keep_alive,
         }
     }
 
@@ -195,18 +206,36 @@ impl<S: IdempotencyStore> OwnedClaimGuard<S> {
         self.claim().release().await
     }
 
-    /// Renews the lease every half lease until the ceiling or a lost lease, then waits forever.
+    /// Runs the work, renewing the lease up to the ceiling set with
+    /// [`keep_alive`](crate::OwnedClaimBuilder::keep_alive) on the builder.
     ///
-    /// A failed renewal is logged and tried again before the lease ends. A zero lease is not
-    /// renewed. Dropping the future mid touch is safe.
-    pub async fn keep_alive(&self, lease: Duration, ceiling: Duration) -> Infallible {
-        self.claim().keep_alive(lease, ceiling).await
+    /// Without a ceiling the lease is not renewed. A failed renewal is logged and tried again
+    /// before the lease ends. Work that blocks its thread also blocks the renewal.
+    pub async fn run<T>(&self, work: impl Future<Output = T>) -> T {
+        self.claim().run(self.keep_alive, work).await
+    }
+
+    /// Consumes the guard and caches the response, claiming the key again if this claim was lost.
+    ///
+    /// If the key is free, the response is cached with the new claim. If another attempt has
+    /// taken it, that attempt keeps it, and the outcome reports what a retry gets. A completion
+    /// that fails with a store error is tried once more.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a store operation fails.
+    pub async fn complete_or_reclaim(
+        self,
+        response: CachedResponse,
+        completed_ttl: Duration,
+    ) -> Result<CacheOutcome, S::Error> {
+        self.claim().cache(response, completed_ttl).await
     }
 }
 
 /// The outcome of caching a response with a claim.
 #[derive(Debug)]
-pub(crate) enum CacheOutcome {
+pub enum CacheOutcome {
     /// The response is cached for the key.
     Cached,
     /// The response is not cached, and the store's rejection says why.
@@ -214,10 +243,6 @@ pub(crate) enum CacheOutcome {
         /// The reason the store rejected the completion.
         rejection: Rejection,
         /// The outcome a retry gets, when another attempt owns the key.
-        #[cfg_attr(
-            not(feature = "middleware"),
-            expect(dead_code, reason = "only the layer acts on what the key holds")
-        )]
         replay: Option<ReplayOutcome>,
     },
 }
@@ -261,9 +286,15 @@ impl<S: IdempotencyStore> Claim<'_, S> {
         self.store.remove(self.key, self.fencing_token).await
     }
 
-    /// Renews the lease every half lease until the ceiling or a lost lease, then waits forever.
-    async fn keep_alive(self, lease: Duration, ceiling: Duration) -> Infallible {
-        renew(|ttl| self.touch(ttl), self.key, lease, ceiling).await
+    /// Runs the work, renewing the lease up to the ceiling when there is one.
+    async fn run<T>(self, ceiling: Option<Duration>, work: impl Future<Output = T>) -> T {
+        let Some(ceiling) = ceiling else {
+            return work.await;
+        };
+        tokio::select! {
+            output = work => output,
+            never = renew(|ttl| self.touch(ttl), self.key, self.entry.ttl, ceiling) => match never {},
+        }
     }
 
     /// Caches the response, and claims the key again if the store rejects the write.

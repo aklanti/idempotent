@@ -89,7 +89,8 @@ impl<'store, S: IdempotencyStore, State> ClaimBuilder<'store, S, State> {
     ///
     /// After the ceiling the lease lapses, and the next attempt can take the key. A completion
     /// that comes later still caches its response while the key is free. A side effect that blocks
-    /// its thread also blocks the renewal.
+    /// its thread also blocks the renewal. A guard from `try_insert` renews while its `run` drives
+    /// the work.
     pub const fn keep_alive(mut self, ceiling: Duration) -> Self {
         self.keep_alive = Some(ceiling);
         self
@@ -110,7 +111,9 @@ impl<'store, S: IdempotencyStore> ClaimBuilder<'store, S, WithFingerprint> {
         let entry = IdempotencyEntry::new(fingerprint, self.processing_ttl);
         let outcome = match self.store.try_insert(self.key, entry.clone()).await? {
             InsertResult::Claimed { fencing_token } => {
-                ClaimOutcome::Claimed(ClaimGuard::new(self.store, self.key, fencing_token, entry))
+                let guard =
+                    ClaimGuard::new(self.store, self.key, fencing_token, entry, self.keep_alive);
+                ClaimOutcome::Claimed(guard)
             }
             InsertResult::Exists(existing) => ClaimOutcome::Exists {
                 existing,
@@ -147,20 +150,18 @@ impl<'store, S: IdempotencyStore> ClaimBuilder<'store, S, WithFingerprint> {
         F: FnOnce(FencingToken) -> Fut,
         Fut: Future<Output = Result<Response, Box<dyn std::error::Error + Send + Sync>>>,
     {
-        let keep_alive = self.keep_alive;
-        let processing_ttl = self.processing_ttl;
         match self.try_insert().await.map_err(ExecutionError::Store)? {
             ClaimOutcome::Claimed(guard) => {
-                let value = run_with_renewal(
-                    side_effect(guard.fencing_token()),
-                    keep_alive.map(|ceiling| guard.keep_alive(processing_ttl, ceiling)),
-                )
-                .await
-                .map_err(ExecutionError::SideEffect)?;
+                let value = guard
+                    .run(side_effect(guard.fencing_token()))
+                    .await
+                    .map_err(ExecutionError::SideEffect)?;
                 let encoded = value
                     .to_response()
                     .map_err(|error| ExecutionError::Payload(error.into()))?;
-                let cached = guard.cache(encoded.clone(), completed_ttl).await;
+                let cached = guard
+                    .complete_or_reclaim(encoded.clone(), completed_ttl)
+                    .await;
                 cached_outcome(cached, value, encoded)
             }
             ClaimOutcome::Exists {
@@ -314,7 +315,8 @@ impl<S: IdempotencyStore, State> OwnedClaimBuilder<S, State> {
     ///
     /// After the ceiling the lease lapses, and the next attempt can take the key. A completion
     /// that comes later still caches its response while the key is free. A side effect that blocks
-    /// its thread also blocks the renewal.
+    /// its thread also blocks the renewal. A guard from `try_insert` renews while its `run` drives
+    /// the work.
     pub const fn keep_alive(mut self, ceiling: Duration) -> Self {
         self.keep_alive = Some(ceiling);
         self
@@ -336,7 +338,7 @@ impl<S: IdempotencyStore> OwnedClaimBuilder<S, WithFingerprint> {
         let entry = IdempotencyEntry::new(fingerprint, self.processing_ttl);
         let outcome = match self.store.try_insert(&self.key, entry.clone()).await? {
             InsertResult::Claimed { fencing_token } => OwnedClaimOutcome::Claimed(
-                OwnedClaimGuard::new(self.store, self.key, fencing_token, entry),
+                OwnedClaimGuard::new(self.store, self.key, fencing_token, entry, self.keep_alive),
             ),
             InsertResult::Exists(existing) => OwnedClaimOutcome::Exists {
                 existing,
@@ -475,6 +477,8 @@ pub enum ExecutionOutcome<Response = CachedResponse> {
         rejection: Rejection,
         /// The response the side effect produced.
         response: Response,
+        /// The outcome a retry gets, when another attempt owns the key.
+        replay: Option<ReplayOutcome>,
     },
     /// The cached response was replayed.
     Replayed(Response),
@@ -493,9 +497,11 @@ impl<Response> ExecutionOutcome<Response> {
             Self::Fenced {
                 rejection,
                 response,
+                replay,
             } => ExecutionOutcome::Fenced {
                 rejection,
                 response: f(response),
+                replay,
             },
             Self::InFlight => ExecutionOutcome::InFlight,
             Self::FingerprintMismatch => ExecutionOutcome::FingerprintMismatch,
@@ -557,9 +563,10 @@ fn cached_outcome<Response, StoreError>(
 ) -> Result<ExecutionOutcome<Response>, ExecutionError<StoreError>> {
     match cached {
         Ok(CacheOutcome::Cached) => Ok(ExecutionOutcome::Executed(value)),
-        Ok(CacheOutcome::Uncached { rejection, .. }) => Ok(ExecutionOutcome::Fenced {
+        Ok(CacheOutcome::Uncached { rejection, replay }) => Ok(ExecutionOutcome::Fenced {
             rejection,
             response: value,
+            replay,
         }),
         Err(source) => Err(ExecutionError::Completion {
             source,
@@ -581,21 +588,6 @@ fn replayed<Response: Cacheable, StoreError>(
         ReplayOutcome::FingerprintMismatch => ExecutionOutcome::FingerprintMismatch,
     };
     Ok(outcome)
-}
-
-/// Runs the side effect, racing it against the lease renewal when one is set.
-async fn run_with_renewal<T, Work, Renewal>(work: Work, renewal: Option<Renewal>) -> T
-where
-    Work: Future<Output = T>,
-    Renewal: Future<Output = std::convert::Infallible>,
-{
-    match renewal {
-        Some(renewal) => tokio::select! {
-            output = work => output,
-            never = renewal => match never {},
-        },
-        None => work.await,
-    }
 }
 
 impl From<ReplayOutcome> for ExecutionOutcome {
@@ -621,6 +613,7 @@ mod tests {
     use crate::IdempotencyKey;
     use crate::IdempotencyStore;
     use crate::Metadata;
+    use crate::ReplayOutcome;
     use crate::fencing_token::Rejection;
     use crate::store::memory::MemoryStore;
 
@@ -658,6 +651,7 @@ mod tests {
         let ExecutionOutcome::Fenced {
             rejection,
             response,
+            ..
         } = first
         else {
             panic!("expected the completion after lease expiry to be fenced");
@@ -711,6 +705,7 @@ mod tests {
         let ExecutionOutcome::Fenced {
             rejection,
             response,
+            ..
         } = first
         else {
             panic!("expected the completion after a reclaim to be fenced");
@@ -740,6 +735,63 @@ mod tests {
         };
         assert_eq!(cached, created(b"second"));
         assert_ne!(cached, created(b"first"));
+    }
+
+    #[tokio::test]
+    async fn execute_or_replay_reports_winner_response_when_fenced() {
+        let store = memory_store();
+        let key = IdempotencyKey::new("overtaken").expect("valid key");
+
+        let late = store
+            .claim(&key, Duration::ZERO)
+            .fingerprint(OPERATION, b"{}")
+            .execute_or_replay(COMPLETED_TTL, |_token| {
+                let store = &store;
+                let key = &key;
+                async move {
+                    let winner: ExecutionOutcome = store
+                        .claim(key, PROCESSING_TTL)
+                        .fingerprint(OPERATION, b"{}")
+                        .execute_or_replay(
+                            COMPLETED_TTL,
+                            |_token| async move { Ok(created(b"winner")) },
+                        )
+                        .await?;
+                    assert!(matches!(winner, ExecutionOutcome::Executed(_)));
+                    Ok(created(b"late"))
+                }
+            })
+            .await
+            .expect("execute");
+
+        let ExecutionOutcome::Fenced { replay, .. } = late else {
+            panic!("expected the late completion to be fenced");
+        };
+        assert_eq!(replay, Some(ReplayOutcome::Replayed(created(b"winner"))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guard_run_renews_lease() {
+        let store = memory_store();
+        let key = IdempotencyKey::new("driven").expect("valid key");
+        let outcome = store
+            .claim(&key, Duration::from_secs(1))
+            .keep_alive(Duration::from_secs(60))
+            .fingerprint(OPERATION, b"{}")
+            .try_insert()
+            .await
+            .expect("claim");
+        let ClaimOutcome::Claimed(guard) = outcome else {
+            panic!("expected a fresh claim");
+        };
+
+        guard.run(tokio::time::sleep(Duration::from_secs(5))).await;
+
+        let cached = guard
+            .complete(created(b"slow"), COMPLETED_TTL)
+            .await
+            .expect("complete");
+        assert_eq!(cached, FencedOutcome::Applied);
     }
 
     #[tokio::test]
@@ -992,6 +1044,7 @@ mod tests {
         let ExecutionOutcome::Fenced {
             rejection,
             response,
+            ..
         } = outcome
         else {
             panic!("expected the completion after the ceiling to be fenced");
@@ -1175,6 +1228,7 @@ mod json_tests {
         let ExecutionOutcome::Fenced {
             rejection,
             response,
+            ..
         } = lapsed
         else {
             panic!("expected the completion of a key another attempt completed to be fenced");

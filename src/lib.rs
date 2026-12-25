@@ -55,6 +55,8 @@ pub use self::fingerprint::Fingerprint;
 #[doc(inline)]
 pub use self::fingerprint::Operation;
 #[doc(inline)]
+pub use self::guard::CacheOutcome;
+#[doc(inline)]
 pub use self::guard::ClaimGuard;
 #[doc(inline)]
 pub use self::guard::OwnedClaimGuard;
