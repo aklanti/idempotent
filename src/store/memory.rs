@@ -112,7 +112,7 @@ impl IdempotencyStore for MemoryStore {
         tracing::instrument(
             name = "MemoryStore::try_insert",
             skip(self),
-            fields(key = %key),
+            fields(key = %key.digest()),
             err(Display),
         )
     )]
@@ -139,7 +139,7 @@ impl IdempotencyStore for MemoryStore {
         tracing::instrument(
             name = "MemoryStore::complete",
             skip(self, entry, fencing_token),
-            fields(key  = %key),
+            fields(key  = %key.digest()),
             err(Display),
         )
     )]
@@ -213,7 +213,12 @@ impl IdempotencyStore for MemoryStore {
 
     #[cfg_attr(
         feature = "tracing",
-        tracing::instrument(name = "MemoryStore::purge", skip(self), fields(key = %key), err(Display))
+        tracing::instrument(
+            name = "MemoryStore::purge",
+            skip(self),
+            fields(key = %key.digest()),
+            err(Display)
+        )
     )]
     async fn purge(&self, key: &IdempotencyKey) -> Result<(), Self::Error> {
         let (reply, rx) = oneshot::channel();

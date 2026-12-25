@@ -246,6 +246,12 @@ use idempotent::IdempotencyKey;
 use idempotent::memory::MemoryStore;
 use idempotent::middleware::IdempotencyLayer;
 
+/// The identity an authentication layer outside this one verified.
+#[derive(Clone)]
+struct ActingUser {
+    id: String,
+}
+
 async fn issue(key: IdempotencyKey) -> String {
     format!("issued under {key}")
 }
@@ -253,11 +259,8 @@ async fn issue(key: IdempotencyKey) -> String {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let layer = IdempotencyLayer::new(MemoryStore::builder().try_build()?).principal(|parts| {
-        parts
-            .headers
-            .get("x-tenant")
-            .and_then(|tenant| tenant.to_str().ok())
-            .map(String::from)
+        let acting_user: Option<&ActingUser> = parts.extensions.get();
+        acting_user.map(|acting_user| acting_user.id.clone())
     });
     let tracker = layer.tracker();
     let app: Router = Router::new().route("/credentials", post(issue)).layer(layer);
@@ -269,7 +272,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The layer does not wrap a service until you say where principals come from. `principal` binds every key to the principal a hook finds, so one client cannot replay another's response, and `without_principal` declares a single client. Outside the layer, `IdempotencyKey::with_principal` builds the same key. Everything the handler returns is cached, failures included. A handler that rejected a request before doing anything puts `Unprocessed` in its response's extensions, and the layer frees the key, as it does for a 401, 425 or 429. A `set-cookie` header is never stored. A handler that outlives its lease can lose the key to another request. It then sends that request's cached response, or 409 while it is still running, rather than its own. The [middleware module docs][url-middleware] cover capacity, limits, and shutdown.
+The layer does not wrap a service until you say where principals come from. `principal` binds every key to the principal a hook finds, so one client cannot replay another's response, and `without_principal` declares a single client. Outside the layer, `IdempotencyKey::with_principal` builds the same key. Authentication runs outside the layer and the hook reads the identity it verified, because a replay never reaches the wrapped service. Everything the handler returns is cached, failures included. A handler that rejected a request before doing anything puts `Unprocessed` in its response's extensions, and the layer frees the key, as it does for a 401, 425 or 429. A `set-cookie` header is never stored. A handler that outlives its lease can lose the key to another request. It then sends that request's cached response, or 409 while it is still running, rather than its own. The [middleware module docs][url-middleware] cover capacity, limits, and shutdown.
 
 ## Optional features
 

@@ -105,6 +105,11 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
+    /// The identity an outer authentication layer verified.
+    #[cfg(feature = "aws-lc-rs")]
+    #[derive(Clone)]
+    struct ActingUser(&'static str);
+
     #[cfg(feature = "aws-lc-rs")]
     #[tokio::test]
     async fn handler_extracts_key_resolved_by_layer() {
@@ -114,15 +119,12 @@ mod tests {
                 post(|key: IdempotencyKey| async move { key.to_string() }),
             )
             .layer(IdempotencyLayer::new(store()).principal(|parts| {
-                parts
-                    .headers
-                    .get("x-caller")
-                    .and_then(|caller| caller.to_str().ok())
-                    .map(String::from)
+                let acting_user: Option<&ActingUser> = parts.extensions.get();
+                acting_user.map(|ActingUser(id)| (*id).to_owned())
             }));
         let request = Request::post("/credentials")
             .header("idempotency-key", "cred-offer-123")
-            .header("x-caller", "did:web:alice.example")
+            .extension(ActingUser("did:web:alice.example"))
             .body(Body::from("{}"))
             .expect("valid request");
 

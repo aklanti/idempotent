@@ -50,6 +50,10 @@
 //! the store uses. That is the key to [`purge`](crate::IdempotencyStore::purge) when a cached
 //! failure must go before its lease ends.
 //!
+//! Authentication runs outside this layer, and the principal is the identity it verified, never
+//! a header the client chose. A replay is sent from the store and never reaches the wrapped
+//! service, and nothing inside the layer authenticates it.
+//!
 //! # Operating it
 //!
 //! At steady state the cache size is the request rate times the completed lease times the average
@@ -60,7 +64,9 @@
 //! A concurrency limit or a timeout outside this layer releases its permit when the response
 //! future is dropped. The handler keeps running in its task, so such limits bound real work only
 //! between this layer and the handler. [`IdempotencyLayer::max_in_flight`] is the one bound that
-//! sees the tasks. The memory store deduplicates within one process only.
+//! sees the tasks. The task also reads the upload, and abandons it when the response future is
+//! dropped before the key is claimed. Task-locals set outside the layer are not visible in the
+//! handler. The memory store deduplicates within one process only.
 //!
 //! Make the side effect idempotent downstream where you can. Derive the credential identifier,
 //! the database row, or the signer's request id from the key. A crash between the side effect

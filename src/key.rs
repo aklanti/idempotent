@@ -4,6 +4,9 @@ use std::borrow::Borrow;
 use std::fmt;
 use std::str::FromStr;
 
+#[cfg(feature = "tracing")]
+use xxhash_rust::xxh3;
+
 use crate::Error;
 
 /// A validated idempotency key.
@@ -68,6 +71,12 @@ impl IdempotencyKey {
             return Err(Error::InvalidKey);
         }
         Ok(())
+    }
+
+    /// Returns a digest that identifies the key in logs without revealing it.
+    #[cfg(feature = "tracing")]
+    pub(crate) fn digest(&self) -> KeyDigest {
+        KeyDigest(xxh3::xxh3_64(self.0.as_bytes()))
     }
 
     /// Returns the idempotency key as a string slice.
@@ -246,6 +255,17 @@ impl From<IdempotencyKey> for String {
 impl fmt::Display for IdempotencyKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
+    }
+}
+
+/// A 64-bit digest of a key, shown as sixteen hex digits.
+#[cfg(feature = "tracing")]
+pub(crate) struct KeyDigest(u64);
+
+#[cfg(feature = "tracing")]
+impl fmt::Display for KeyDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}", self.0)
     }
 }
 

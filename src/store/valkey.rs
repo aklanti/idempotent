@@ -194,7 +194,7 @@ impl IdempotencyStore for ValkeyStore {
         tracing::instrument(
             name = "ValkeyStore::try_insert",
             skip(self, entry),
-            fields(key = %key, prefix = ?self.prefix),
+            fields(key = %key.digest(), prefix = ?self.prefix),
             err(Display))
     )]
     async fn try_insert(
@@ -234,7 +234,7 @@ impl IdempotencyStore for ValkeyStore {
         tracing::instrument(
             name = "ValkeyStore::complete",
             skip(self, entry, fencing_token),
-            fields(key = %key, prefix = ?self.prefix),
+            fields(key = %key.digest(), prefix = ?self.prefix),
             err(Display),
         )
     )]
@@ -267,7 +267,7 @@ impl IdempotencyStore for ValkeyStore {
         feature = "tracing",
         tracing::instrument(
             name = "ValkeyStore::remove",
-            fields(key = %key, prefix = ?self.prefix),
+            fields(key = %key.digest(), prefix = ?self.prefix),
             skip(self, fencing_token),
             err(Display),
         )
@@ -296,7 +296,7 @@ impl IdempotencyStore for ValkeyStore {
         feature = "tracing",
         tracing::instrument(
             name = "ValkeyStore::touch",
-            fields(key = %key, prefix = ?self.prefix),
+            fields(key = %key.digest(), prefix = ?self.prefix),
             skip(self, fencing_token),
             err(Display),
         )
@@ -327,7 +327,7 @@ impl IdempotencyStore for ValkeyStore {
         feature = "tracing",
         tracing::instrument(
             name = "ValkeyStore::purge",
-            fields(key = %key, prefix = ?self.prefix),
+            fields(key = %key.digest(), prefix = ?self.prefix),
             skip(self),
             err(Display),
         )

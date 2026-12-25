@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Try a completion once more after a store error, where one failed write left the response uncached and the retry after the lease ran the side effect again
 - Free a claim in the memory store when nobody received its token
 - Renew the lease of a guard from `try_insert`, where the builder's `keep_alive` was ignored
+- Write a digest of the key to spans and logs, where the key itself was written
+- Abandon an upload whose response future is dropped before the key is claimed, where its task read on and kept its permit, and reject a request whose declared body is over the cap before a task starts
 - Complete the key with a 409, `IdempotencyRejection::ResponseNotCached`, for a response that is streaming, over the cap or fails to read, where the claim lapsed and a later retry ran the handler again
 
 ### Features

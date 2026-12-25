@@ -337,7 +337,11 @@ impl<S: IdempotencyStore> Claim<'_, S> {
             // The write may have applied with its reply lost, and the second try reports which.
             Err(_error) => {
                 #[cfg(feature = "tracing")]
-                tracing::warn!(key = %self.key, error = %_error, "the completion failed, trying again");
+                tracing::warn!(
+                    key = %self.key.digest(),
+                    error = %_error,
+                    "the completion failed, trying again"
+                );
                 self.complete(response.clone(), completed_ttl).await?
             }
         };
@@ -349,7 +353,7 @@ impl<S: IdempotencyStore> Claim<'_, S> {
         };
         #[cfg(feature = "tracing")]
         tracing::warn!(
-            key = %self.key,
+            key = %self.key.digest(),
             ?rejection,
             "the store rejected the completion after the side effect ran, claiming the key again"
         );
@@ -365,7 +369,7 @@ impl<S: IdempotencyStore> Claim<'_, S> {
                     FencedOutcome::Rejected(rejection) => {
                         #[cfg(feature = "tracing")]
                         tracing::warn!(
-                            key = %self.key,
+                            key = %self.key.digest(),
                             ?rejection,
                             "the new claim was lost before the response was cached"
                         );
@@ -411,17 +415,28 @@ where
                     Ok(Ok(FencedOutcome::Applied)) => interval,
                     Ok(Ok(FencedOutcome::Rejected(_lost))) => {
                         #[cfg(feature = "tracing")]
-                        tracing::warn!(key = %key, rejection = ?_lost, "the processing lease was lost");
+                        tracing::warn!(
+                            key = %key.digest(),
+                            rejection = ?_lost,
+                            "the processing lease was lost"
+                        );
                         return;
                     }
                     Ok(Err(_error)) => {
                         #[cfg(feature = "tracing")]
-                        tracing::warn!(key = %key, error = %_error, "failed to renew the processing lease");
+                        tracing::warn!(
+                            key = %key.digest(),
+                            error = %_error,
+                            "failed to renew the processing lease"
+                        );
                         retry
                     }
                     Err(_elapsed) => {
                         #[cfg(feature = "tracing")]
-                        tracing::warn!(key = %key, "renewing the processing lease timed out");
+                        tracing::warn!(
+                            key = %key.digest(),
+                            "renewing the processing lease timed out"
+                        );
                         retry
                     }
                 };
@@ -429,7 +444,7 @@ where
         };
         if tokio::time::timeout(ceiling, renewals).await.is_err() {
             #[cfg(feature = "tracing")]
-            tracing::warn!(key = %key, "keep-alive ceiling reached, the lease will lapse");
+            tracing::warn!(key = %key.digest(), "keep-alive ceiling reached, the lease will lapse");
         }
     }
     std::future::pending().await

@@ -86,7 +86,7 @@ impl MemoryStoreActor {
 
         #[cfg(feature = "tracing")]
         if self.entries.contains_key(&key) {
-            tracing::info!(key = %key, "reclaimed expired key");
+            tracing::info!(key = %key.digest(), "reclaimed expired key");
         }
 
         self.next_token += 1;
@@ -136,7 +136,7 @@ impl MemoryStoreActor {
         };
         if record.fencing_token != fencing_token {
             #[cfg(feature = "tracing")]
-            tracing::warn!(key = %key, "remove rejected: fencing mismatch");
+            tracing::warn!(key = %key.digest(), "remove rejected: fencing mismatch");
             return Rejection::FencingMismatch.into();
         }
         let ExistingEntry::Processing(_) = &record.existing else {
@@ -184,7 +184,7 @@ impl MemoryStoreActor {
 
     pub fn purge(&mut self, key: &IdempotencyKey) {
         #[cfg(feature = "tracing")]
-        tracing::warn!(key = %key, "purge: unfenced delete");
+        tracing::warn!(key = %key.digest(), "purge: unfenced delete");
         self.entries.remove(key);
     }
 

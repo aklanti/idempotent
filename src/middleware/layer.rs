@@ -1,5 +1,6 @@
 //! The HTTP idempotency middleware.
 
+use std::convert::Infallible;
 use std::fmt;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -23,6 +24,7 @@ use http_body_util::LengthLimitError;
 use http_body_util::Limited;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 use tower::Layer;
@@ -133,15 +135,18 @@ impl<S> Settings<S> {
 /// use idempotent::memory::MemoryStore;
 /// use idempotent::middleware::IdempotencyLayer;
 ///
+/// /// The identity an authentication layer outside this one verified.
+/// #[derive(Clone)]
+/// struct ActingUser {
+///     id: String,
+/// }
+///
 /// # #[tokio::main]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let layer = IdempotencyLayer::new(MemoryStore::builder().try_build()?)
 ///     .principal(|parts| {
-///         parts
-///             .headers
-///             .get("x-tenant")
-///             .and_then(|tenant| tenant.to_str().ok())
-///             .map(String::from)
+///         let acting_user: Option<&ActingUser> = parts.extensions.get();
+///         acting_user.map(|acting_user| acting_user.id.clone())
 ///     })
 ///     .max_in_flight(512);
 /// let tracker = layer.tracker();
@@ -426,10 +431,17 @@ where
                 return ResponseFuture::rejected(rejection);
             }
         };
+        let over_cap = u64::try_from(self.settings.max_body_size)
+            .is_ok_and(|max| body.size_hint().lower() > max);
+        if over_cap {
+            #[cfg(feature = "tracing")]
+            tracing::warn!("request body exceeds max_body_size");
+            return ResponseFuture::rejected(IdempotencyRejection::BodyTooLarge);
+        }
         #[cfg(feature = "tracing")]
         let span = tracing::info_span!(
             "idempotent.middleware",
-            idempotency_key = %key,
+            idempotency_key = %key.digest(),
             http.method = %parts.method,
             url.path = parts.uri.path(),
             outcome = tracing::field::Empty,
@@ -446,16 +458,19 @@ where
             }
         };
         let settings = Arc::clone(&self.settings);
-        let future = handle(settings, inner, parts, body, key, permit);
+        let (gone, waiting) = oneshot::channel();
+        let future = handle(settings, inner, parts, body, key, permit, gone);
         #[cfg(feature = "tracing")]
         let future = tracing::Instrument::instrument(future, span);
-        ResponseFuture::detached(self.settings.tracker.spawn(future))
+        ResponseFuture::detached(self.settings.tracker.spawn(future), waiting)
     }
 }
 
 /// Handles a request with a key to completion, detached from the connection.
 ///
-/// The permit for the cap on requests in flight is released when the handling ends.
+/// The permit for the cap on requests in flight is released when the handling ends. The upload
+/// is abandoned if the response future is dropped before the body is read, and nothing is
+/// claimed.
 async fn handle<S, Inner, ReqBody, ResBody>(
     settings: Arc<Settings<S>>,
     mut inner: Inner,
@@ -463,6 +478,7 @@ async fn handle<S, Inner, ReqBody, ResBody>(
     body: ReqBody,
     key: IdempotencyKey,
     _permit: OwnedSemaphorePermit,
+    mut gone: oneshot::Sender<Infallible>,
 ) -> Result<Response<ResBody>, Inner::Error>
 where
     S: IdempotencyStore,
@@ -472,7 +488,14 @@ where
     ResBody: Body + From<Bytes>,
     ResBody::Error: Into<BoxError>,
 {
-    let bytes = match buffer(body, settings.max_body_size).await {
+    let buffered = tokio::select! {
+        buffered = buffer(body, settings.max_body_size) => buffered,
+        () = gone.closed() => {
+            outcome("abandoned");
+            return Ok(IdempotencyRejection::RequestBodyFailed.render());
+        }
+    };
+    let bytes = match buffered {
         Ok(Buffered::Bytes(bytes)) => bytes,
         Ok(Buffered::TooLarge) => {
             outcome("rejected");
@@ -698,7 +721,10 @@ pin_project_lite::pin_project! {
     enum Kind<F, B, E> {
         Passthrough { #[pin] future: F },
         Rejected { response: Option<Response<B>> },
-        Detached { task: JoinHandle<Result<Response<B>, E>> },
+        Detached {
+            task: JoinHandle<Result<Response<B>, E>>,
+            _waiting: oneshot::Receiver<Infallible>,
+        },
     }
 }
 
@@ -726,9 +752,15 @@ impl<F, B, E> ResponseFuture<F, B, E> {
         }
     }
 
-    const fn detached(task: JoinHandle<Result<Response<B>, E>>) -> Self {
+    const fn detached(
+        task: JoinHandle<Result<Response<B>, E>>,
+        waiting: oneshot::Receiver<Infallible>,
+    ) -> Self {
         Self {
-            kind: Kind::Detached { task },
+            kind: Kind::Detached {
+                task,
+                _waiting: waiting,
+            },
         }
     }
 }
@@ -746,7 +778,7 @@ where
             KindProj::Rejected { response } => Poll::Ready(Ok(response
                 .take()
                 .expect("ResponseFuture polled after completion"))),
-            KindProj::Detached { task } => match std::task::ready!(Pin::new(task).poll(cx)) {
+            KindProj::Detached { task, .. } => match std::task::ready!(Pin::new(task).poll(cx)) {
                 Ok(result) => Poll::Ready(result),
                 Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
                 Err(_cancelled) => {
@@ -943,11 +975,17 @@ mod service_tests {
 
     const KEY: &str = "cred-offer-123";
 
-    /// A body that is either whole or fails on the first read.
+    /// A body that is whole, fails on the first read, or never arrives.
     enum TestBody {
         Full(Full<Bytes>),
         Failing,
+        Stalled,
     }
+
+    /// The identity an outer authentication layer verified.
+    #[cfg(feature = "aws-lc-rs")]
+    #[derive(Clone)]
+    struct ActingUser(String);
 
     impl From<Bytes> for TestBody {
         fn from(bytes: Bytes) -> Self {
@@ -972,6 +1010,7 @@ mod service_tests {
             match self.get_mut() {
                 Self::Full(full) => Pin::new(full).poll_frame(cx).map_err(Into::into),
                 Self::Failing => Poll::Ready(Some(Err("body failed".into()))),
+                Self::Stalled => Poll::Pending,
             }
         }
 
@@ -979,6 +1018,7 @@ mod service_tests {
             match self {
                 Self::Full(full) => full.size_hint(),
                 Self::Failing => SizeHint::with_exact(4),
+                Self::Stalled => SizeHint::new(),
             }
         }
     }
@@ -1251,17 +1291,14 @@ mod service_tests {
         let handler = Handler::answering(StatusCode::CREATED, "issued");
         let service = IdempotencyLayer::new(store.clone())
             .principal(|parts| {
-                parts
-                    .headers
-                    .get("x-caller")
-                    .and_then(|caller| caller.to_str().ok())
-                    .map(String::from)
+                let acting_user: Option<&ActingUser> = parts.extensions.get();
+                acting_user.map(|ActingUser(id)| id.clone())
             })
             .layer(handler.clone());
         let request = |caller: &str| {
             Request::post("/credentials")
                 .header(DEFAULT_HEADER, KEY)
-                .header("x-caller", caller)
+                .extension(ActingUser(caller.to_owned()))
                 .body(TestBody::from("{}"))
                 .expect("valid request")
         };
@@ -1715,6 +1752,28 @@ mod service_tests {
         assert_eq!(first.status(), StatusCode::OK);
         assert_eq!(third.status(), StatusCode::OK);
         assert_eq!(handler.runs(), 2);
+    }
+
+    #[tokio::test]
+    async fn dropped_response_future_ends_stalled_upload() {
+        let layer = IdempotencyLayer::new(store()).without_principal();
+        let mut service = layer.layer(Handler::answering(StatusCode::OK, "done"));
+        let stalled = Request::post("/credentials")
+            .header(DEFAULT_HEADER, KEY)
+            .body(TestBody::Stalled)
+            .expect("valid request");
+
+        let Ok(ready) = service.ready().await;
+        let response = ready.call(stalled);
+        assert_eq!(layer.in_flight(), 1);
+        drop(response);
+
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while layer.in_flight() != 0 {
+                tokio::task::yield_now().await;
+            }
+        });
+        ended.await.expect("the upload task ends");
     }
 
     #[tokio::test]
