@@ -5,13 +5,13 @@
 
 # idempotent
 
-At-most-once execution of side effects. For a given idempotency key the side effect runs at most once, and every retry within the TTL window receives the cached response.
+Runs a side effect once for each idempotency key and replays its response to every retry within the TTL. An attempt that fails or dies part way can run again, as [Side effects that cannot be undone](#side-effects-that-cannot-be-undone) explains.
 
 ## Highlights
 
 - **Claim, run, cache in one call:** `execute_or_replay` claims the key, runs your side effect once, caches its response, and replays it to every retry within the TTL
 - **Typestate entries:** `Processing` → `Completed` is checked at compile time, so an entry cannot be completed twice or without its replay lease
-- **Fencing tokens:** a completion from an attempt that lost its claim is rejected, including an attempt that started before a Valkey restart
+- **Fencing tokens:** a completion from an attempt that lost its claim is rejected, also when a Valkey restart lost the claim
 - **Fingerprint matching:** a retry with a different request than the original is rejected; ships with an xxHash3 default, implement `FingerprintStrategy` for your own
 - **Pluggable stores:** an in-memory store and a Valkey/Redis store; implement [`IdempotencyStore`][url-docs-store] for another backend
 - **UUID keys:** `IdempotencyKey::from_uuid` takes a UUID the caller generated
@@ -214,7 +214,7 @@ If the process dies after the side effect ran but before the completion was stor
 
 ### Running on Valkey
 
-Enable AOF persistence (`appendonly yes`) and disable eviction (`maxmemory-policy noeviction`), because an evicted key loses its claim and the retry runs again. Use a single node. Valkey Cluster is not supported, because the claim script writes the entry and the fencing-token counter, two keys in different slots, which a cluster rejects. A failover to a replica changes the server's run id, so attempts started on the old primary are fenced after promotion. Claims that had not replicated are gone with their keys. With `appendfsync everysec` a crash can still lose the last second of claims; `appendfsync always` closes that window at one fsync per claim.
+Enable AOF persistence (`appendonly yes`) and disable eviction (`maxmemory-policy noeviction`), because an evicted key loses its claim and the retry runs again. Use a single node. Valkey Cluster is not supported, because the claim script writes the entry and the fencing-token counter, two keys in different slots, which a cluster rejects. A failover to a replica changes the server's run id, so a new claim does not get the token of an old one. A claim that had replicated stays with its attempt, which can still complete it. A claim that had not is gone, and a retry runs the side effect again. Restart an old primary before it is promoted again, because it keeps its run id until then and could repeat a token. With `appendfsync everysec` a crash can still lose the last second of claims; `appendfsync always` closes that window at one fsync per claim.
 
 `with_url` builds a store from a connection string; `with_client` and `with_connection_manager` take a redis client or a manager the application already has. Building the store and each command are bounded, five seconds each by default, a wait for a reconnect included. A connection made from a URL has TCP keepalive on, and a `rediss://` URL connects over TLS with aws-lc-rs:
 

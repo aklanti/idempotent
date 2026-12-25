@@ -349,7 +349,7 @@ impl<S: IdempotencyStore> Claim<'_, S> {
                 #[cfg(feature = "tracing")]
                 tracing::warn!(
                     key = %self.key.digest(),
-                    error = %_error,
+                    error = ?_error,
                     "the completion failed, trying again"
                 );
                 self.complete(response.clone(), completed_ttl).await?
@@ -410,7 +410,7 @@ async fn renew<F, Fut, E>(
 where
     F: FnMut(Duration) -> Fut,
     Fut: Future<Output = Result<FencedOutcome, E>>,
-    E: std::fmt::Display,
+    E: fmt::Debug,
 {
     #[cfg(not(feature = "tracing"))]
     let _ = key;
@@ -436,7 +436,7 @@ where
                         #[cfg(feature = "tracing")]
                         tracing::warn!(
                             key = %key.digest(),
-                            error = %_error,
+                            error = ?_error,
                             "failed to renew the processing lease"
                         );
                         retry

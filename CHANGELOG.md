@@ -50,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Free a claim in the memory store when nobody received its token
 - Renew the lease of a guard from `try_insert`, where the builder's `keep_alive` was ignored
 - Write a digest of the key to spans and logs, where the key itself was written
+- Write a store error to spans and logs with its cause, where only the outer message was written
 - Abandon an upload whose response future is dropped before the key is claimed, where its task read on and kept its permit, and reject a request whose declared body is over the cap before a task starts
 - Send 413 for a body over a limit set outside the layer, where it was 400
 - Stop storing the response headers that the `connection` header lists
@@ -71,7 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Extract `Option<IdempotencyKey>` in an axum handler
 - Implement `Extend` and `IntoIterator` for `Metadata`, add `len` and `is_empty`, and take `impl Into<Bytes>` in `append`
 
-## [3.0.0](https://github.com/aklanti/idempotent/compare/v2.0.0...v3.0.0) - 2026-07-11
+## [3.0.0](https://github.com/aklanti/idempotent/compare/v2.0.0...v3.0.0) - 2026-11-07
 
 ### Breaking changes
 
@@ -150,7 +151,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fence `remove` on the token, so a claim is only removed by the attempt that holds it
 - Extend the processing lease with `touch`, so a handler that outlives the lease is not overtaken by a retry
-- Issue Valkey fencing tokens from the server's run id and a counter, so a token issued before a restart is rejected after it, and the counter is monotonic across calls
+- Issue Valkey fencing tokens from the server's run id and a counter, so a claim made after a restart never gets the token of an earlier one, and the counter is monotonic across calls
 - Compare the fingerprint when completing on Valkey, and report a missing key and a completed key as distinct rejections
 - Mark a claim in progress on Valkey when it is created, and check for the entry rather than its status on replay
 - Fix a replay bug on Valkey when extending a TTL

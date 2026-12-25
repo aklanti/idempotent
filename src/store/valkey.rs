@@ -8,8 +8,9 @@
 //! Valkey Cluster is not supported. The claim script writes the entry and the fencing-token
 //! counter, two keys in different slots, which a cluster rejects.
 //!
-//! Every fencing token includes the server's run id. A token issued before a restart or a
-//! failover never matches one issued after it.
+//! Every fencing token includes the server's run id, which a restart changes, so a restarted server
+//! never issues an old token again. A server that is demoted and promoted again without a restart
+//! keeps its run id and can repeat one. Restart it before the second promotion.
 
 use std::fmt;
 use std::sync::Arc;
@@ -129,9 +130,10 @@ impl ValkeyStore {
         feature = "tracing",
         tracing::instrument(
             name = "ValkeyStore::ping",
-            skip(self),
-            fields(prefix = ?self.prefix),
-            err(Display),
+            level = tracing::Level::INFO,
+            skip_all,
+            fields(prefix = %self.prefix),
+            err(Debug),
         )
     )]
     pub async fn ping(&self) -> Result<(), ValkeyError> {
@@ -191,9 +193,11 @@ impl IdempotencyStore for ValkeyStore {
         feature = "tracing",
         tracing::instrument(
             name = "ValkeyStore::try_insert",
-            skip(self, entry),
-            fields(key = %key.digest(), prefix = ?self.prefix),
-            err(Display))
+            level = tracing::Level::INFO,
+            skip_all,
+            fields(key = %key.digest(), prefix = %self.prefix),
+            err(Debug),
+        )
     )]
     async fn try_insert(
         &self,
@@ -231,9 +235,10 @@ impl IdempotencyStore for ValkeyStore {
         feature = "tracing",
         tracing::instrument(
             name = "ValkeyStore::complete",
-            skip(self, entry, fencing_token),
-            fields(key = %key.digest(), prefix = ?self.prefix),
-            err(Display),
+            level = tracing::Level::INFO,
+            skip_all,
+            fields(key = %key.digest(), prefix = %self.prefix),
+            err(Debug),
         )
     )]
     async fn complete(
@@ -265,9 +270,10 @@ impl IdempotencyStore for ValkeyStore {
         feature = "tracing",
         tracing::instrument(
             name = "ValkeyStore::remove",
-            fields(key = %key.digest(), prefix = ?self.prefix),
-            skip(self, fencing_token),
-            err(Display),
+            level = tracing::Level::INFO,
+            skip_all,
+            fields(key = %key.digest(), prefix = %self.prefix),
+            err(Debug),
         )
     )]
     async fn remove(
@@ -294,9 +300,10 @@ impl IdempotencyStore for ValkeyStore {
         feature = "tracing",
         tracing::instrument(
             name = "ValkeyStore::touch",
-            fields(key = %key.digest(), prefix = ?self.prefix),
-            skip(self, fencing_token),
-            err(Display),
+            level = tracing::Level::INFO,
+            skip_all,
+            fields(key = %key.digest(), prefix = %self.prefix),
+            err(Debug),
         )
     )]
     async fn touch(
@@ -325,9 +332,10 @@ impl IdempotencyStore for ValkeyStore {
         feature = "tracing",
         tracing::instrument(
             name = "ValkeyStore::purge",
-            fields(key = %key.digest(), prefix = ?self.prefix),
-            skip(self),
-            err(Display),
+            level = tracing::Level::INFO,
+            skip_all,
+            fields(key = %key.digest(), prefix = %self.prefix),
+            err(Debug),
         )
     )]
     async fn purge(&self, key: &IdempotencyKey) -> Result<(), Self::Error> {

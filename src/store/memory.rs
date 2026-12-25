@@ -110,9 +110,10 @@ impl IdempotencyStore for MemoryStore {
         feature = "tracing",
         tracing::instrument(
             name = "MemoryStore::try_insert",
-            skip(self),
+            level = tracing::Level::INFO,
+            skip_all,
             fields(key = %key.digest()),
-            err(Display),
+            err(Debug),
         )
     )]
     async fn try_insert(
@@ -132,9 +133,10 @@ impl IdempotencyStore for MemoryStore {
         feature = "tracing",
         tracing::instrument(
             name = "MemoryStore::complete",
-            skip(self, entry, fencing_token),
-            fields(key  = %key.digest()),
-            err(Display),
+            level = tracing::Level::INFO,
+            skip_all,
+            fields(key = %key.digest()),
+            err(Debug),
         )
     )]
     async fn complete(
@@ -154,7 +156,13 @@ impl IdempotencyStore for MemoryStore {
 
     #[cfg_attr(
         feature = "tracing",
-        tracing::instrument(name = "MemoryStore::remove", skip(self, fencing_token), err(Display),)
+        tracing::instrument(
+            name = "MemoryStore::remove",
+            level = tracing::Level::INFO,
+            skip_all,
+            fields(key = %key.digest()),
+            err(Debug),
+        )
     )]
     async fn remove(
         &self,
@@ -171,7 +179,13 @@ impl IdempotencyStore for MemoryStore {
 
     #[cfg_attr(
         feature = "tracing",
-        tracing::instrument(name = "MemoryStore::touch", skip(self, fencing_token), err(Display))
+        tracing::instrument(
+            name = "MemoryStore::touch",
+            level = tracing::Level::INFO,
+            skip_all,
+            fields(key = %key.digest()),
+            err(Debug),
+        )
     )]
     async fn touch(
         &self,
@@ -192,9 +206,10 @@ impl IdempotencyStore for MemoryStore {
         feature = "tracing",
         tracing::instrument(
             name = "MemoryStore::purge",
-            skip(self),
+            level = tracing::Level::INFO,
+            skip_all,
             fields(key = %key.digest()),
-            err(Display)
+            err(Debug),
         )
     )]
     async fn purge(&self, key: &IdempotencyKey) -> Result<(), Self::Error> {

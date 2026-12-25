@@ -675,13 +675,13 @@ const fn outcome(_value: &'static str) {}
 
 /// Logs a failed store call at error, telling a timeout from a failure.
 #[cfg(feature = "tracing")]
-fn store_failed<E: fmt::Display>(operation: &'static str, error: &TimeoutStoreError<E>) {
+fn store_failed<E: fmt::Debug>(operation: &'static str, error: &TimeoutStoreError<E>) {
     match error {
         TimeoutStoreError::Elapsed(timeout) => {
             tracing::error!(operation, ?timeout, "store operation timed out");
         }
         TimeoutStoreError::Store(source) => {
-            tracing::error!(operation, error = %source, "store operation failed");
+            tracing::error!(operation, error = ?source, "store operation failed");
         }
     }
 }

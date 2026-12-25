@@ -3,7 +3,7 @@
 /// A boxed error.
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The error returned by fallible idempotency operations.
+/// The error returned when a key, a principal or a scope is invalid.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
