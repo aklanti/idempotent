@@ -5,7 +5,7 @@ use std::hash::Hash;
 use xxhash_rust::xxh3;
 
 /// A hash of the request operation and body.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Fingerprint(u128);
 
@@ -64,6 +64,7 @@ pub trait FingerprintStrategy {
 }
 
 /// Default strategy using xxHash3.
+#[derive(Debug)]
 pub struct DefaultFingerprintStrategy;
 
 impl FingerprintStrategy for DefaultFingerprintStrategy {

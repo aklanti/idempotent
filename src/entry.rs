@@ -185,6 +185,7 @@ pub enum ExistingEntry {
 
 /// A response to a retry from the entry with the key.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "the outcome is the response a retry gets"]
 pub enum ReplayOutcome {
     /// The cached response of the same request.
     Replayed(CachedResponse),

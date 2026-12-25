@@ -2,7 +2,7 @@
 
 /// The error returned by fallible idempotency operations.
 #[non_exhaustive]
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// The key is empty.
     #[error("idempotency key cannot be empty")]

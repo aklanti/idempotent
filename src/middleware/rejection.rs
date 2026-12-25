@@ -28,6 +28,8 @@ pub enum IdempotencyRejection {
     InFlight,
     /// The handler's response body failed while it was being read for the cache.
     ResponseBodyFailed,
+    /// An earlier request with the key ran, and the layer did not keep its response.
+    ResponseNotCached,
     /// The cap on requests in flight is reached.
     Overloaded,
     /// The store could not be reached, or did not respond in time.
@@ -46,7 +48,7 @@ impl IdempotencyRejection {
             | Self::RequestBodyFailed
             | Self::FingerprintMismatch => StatusCode::BAD_REQUEST,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::InFlight => StatusCode::CONFLICT,
+            Self::InFlight | Self::ResponseNotCached => StatusCode::CONFLICT,
             Self::ResponseBodyFailed => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Overloaded | Self::StoreError | Self::Shutdown => StatusCode::SERVICE_UNAVAILABLE,
         }
@@ -63,6 +65,7 @@ impl IdempotencyRejection {
             Self::BodyTooLarge => "body-too-large",
             Self::InFlight => "in-flight",
             Self::ResponseBodyFailed => "response-body-failed",
+            Self::ResponseNotCached => "response-not-cached",
             Self::Overloaded => "overloaded",
             Self::StoreError => "store-error",
             Self::Shutdown => "shutdown",
@@ -96,6 +99,9 @@ impl IdempotencyRejection {
             }
             Self::ResponseBodyFailed => {
                 "the response could not be read after the handler ran".to_owned()
+            }
+            Self::ResponseNotCached => {
+                "the request already ran and its response was not kept".to_owned()
             }
             Self::Overloaded => "too many idempotent requests are running".to_owned(),
             Self::StoreError => "the idempotency store is unavailable".to_owned(),

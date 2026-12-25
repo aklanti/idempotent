@@ -1,5 +1,6 @@
 //! Borrowed and owned claim guards.
 use std::convert::Infallible;
+use std::fmt;
 use std::time::Duration;
 
 use crate::CachedResponse;
@@ -16,12 +17,22 @@ use crate::fencing_token::Rejection;
 /// A borrowed handle to a claimed key.
 ///
 /// Dropping it leaves the claim in place until its lease expires.
+#[must_use = "a dropped guard leaves the key claimed until its lease ends"]
 pub struct ClaimGuard<'a, S: IdempotencyStore> {
     store: &'a S,
     key: &'a IdempotencyKey,
     fencing_token: FencingToken,
     entry: IdempotencyEntry<Processing>,
     keep_alive: Option<Duration>,
+}
+
+impl<S: IdempotencyStore> fmt::Debug for ClaimGuard<'_, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClaimGuard")
+            .field("key", &self.key)
+            .field("fencing_token", &self.fencing_token)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a, S: IdempotencyStore> ClaimGuard<'a, S> {
@@ -128,12 +139,22 @@ impl<S: IdempotencyStore> ClaimGuard<'_, S> {
 /// An owned claim handle that can outlive the current stack frame.
 ///
 /// Dropping it leaves the claim in place until its lease expires.
+#[must_use = "a dropped guard leaves the key claimed until its lease ends"]
 pub struct OwnedClaimGuard<S: IdempotencyStore> {
     store: S,
     key: IdempotencyKey,
     fencing_token: FencingToken,
     entry: IdempotencyEntry<Processing>,
     keep_alive: Option<Duration>,
+}
+
+impl<S: IdempotencyStore> fmt::Debug for OwnedClaimGuard<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedClaimGuard")
+            .field("key", &self.key)
+            .field("fencing_token", &self.fencing_token)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: IdempotencyStore> OwnedClaimGuard<S> {
@@ -234,7 +255,8 @@ impl<S: IdempotencyStore> OwnedClaimGuard<S> {
 }
 
 /// The outcome of caching a response with a claim.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "an uncached response is lost to a retry"]
 pub enum CacheOutcome {
     /// The response is cached for the key.
     Cached,
@@ -444,7 +466,7 @@ mod tests {
         let OwnedClaimOutcome::Claimed(guard) = claim().await.expect("claim") else {
             panic!("expected a fresh claim");
         };
-        guard.release().await.expect("release");
+        let _ = guard.release().await.expect("release");
 
         let retry = claim().await.expect("claim again");
         assert!(matches!(retry, OwnedClaimOutcome::Claimed(_)));

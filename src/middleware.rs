@@ -22,12 +22,15 @@
 //! The handler runs in its own task, and a client that disconnects cannot cancel it mid side
 //! effect, and the processing lease is renewed while it runs. Everything the handler returns is
 //! cached and replayed, failures included. The layer cannot tell a failure after a partial side
-//! effect from a transient one, and a client that wants a fresh attempt sends a new key. The one
-//! exception is a response marked no-store in its cache-control header, which a handler sets
-//! when it rejected the request before doing anything. The layer then frees the key, and a
-//! corrected retry runs at once. A streaming response, one over the cap, or one whose body fails
-//! to read is returned as it came, and the claim is left to expire. A retry then gets 409 until
-//! the lease ends rather than a second run.
+//! effect from a transient one, and a client that wants a fresh attempt sends a new key. A
+//! set-cookie header is never stored.
+//!
+//! The layer frees the key, and a retry runs at once, for a 401, 425 or 429, which say the
+//! request was not processed. It does the same for a response with [`Unprocessed`] in its
+//! extensions, which a handler adds when it rejected the request before doing anything. A
+//! streaming response, one over the cap, or one whose body fails to read is not cached. The
+//! handler has run, and the key is completed with a 409 that every retry gets rather than a
+//! second run.
 //!
 //! A handler slower than its lease can still lose the key to another request. Sending its
 //! response would then give two requests with one key two different responses. The layer sends
@@ -86,5 +89,7 @@ pub use self::layer::PrincipalSet;
 pub use self::layer::PrincipalUnset;
 #[doc(inline)]
 pub use self::layer::ResponseFuture;
+#[doc(inline)]
+pub use self::layer::Unprocessed;
 #[doc(inline)]
 pub use self::rejection::IdempotencyRejection;

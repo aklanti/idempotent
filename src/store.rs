@@ -152,6 +152,7 @@ pub trait IdempotencyStore: Send + Sync + 'static {
 
 /// The result of [`IdempotencyStore::try_insert`].
 #[derive(Debug, Clone)]
+#[must_use = "a claimed key stays claimed until its lease ends"]
 pub enum InsertResult {
     /// A key is successfully claimed.
     ///

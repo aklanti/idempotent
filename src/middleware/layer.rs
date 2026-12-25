@@ -31,6 +31,7 @@ use tower::Service;
 use super::rejection::IdempotencyRejection;
 use crate::CacheOutcome;
 use crate::CachedResponse;
+use crate::ClaimGuard;
 use crate::ClaimOutcome;
 use crate::FencedOutcome;
 use crate::IdempotencyEntry;
@@ -44,6 +45,12 @@ use crate::entry::Processing;
 use crate::fencing_token::FencingToken;
 use crate::fingerprint::DefaultFingerprintStrategy;
 use crate::fingerprint::FingerprintStrategy;
+
+/// A response extension for a request the handler rejected before any side effect.
+///
+/// The layer frees the key of a response that has it, and a corrected retry runs at once.
+#[derive(Debug, Clone, Copy)]
+pub struct Unprocessed;
 
 /// A boxed error.
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -266,7 +273,7 @@ impl<S, State> IdempotencyLayer<S, State> {
     /// Caps the request body the layer buffers and the response body it caches.
     ///
     /// One mebibyte by default. A larger request is rejected with 413. A larger response is
-    /// returned uncached, and its claim is left to expire.
+    /// returned uncached, and a retry gets 409.
     pub const fn max_body_size(mut self, bytes: usize) -> Self {
         self.settings.max_body_size = bytes;
         self
@@ -508,18 +515,24 @@ where
         }
     };
 
-    if declines_caching(response.headers()) {
-        outcome("declined");
+    let marker: Option<&Unprocessed> = response.extensions().get();
+    let unprocessed = marker.is_some()
+        || matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS
+        );
+    if unprocessed {
+        outcome("unprocessed");
         match guard.release().await {
             Ok(FencedOutcome::Applied) => {
                 #[cfg(feature = "tracing")]
-                tracing::info!("handler declined caching, claim released");
+                tracing::info!("request was not processed, claim released");
             }
             Ok(FencedOutcome::Rejected(_rejection)) => {
                 #[cfg(feature = "tracing")]
                 tracing::warn!(
                     rejection = ?_rejection,
-                    "handler declined caching, but the claim was no longer held"
+                    "request was not processed, but the claim was no longer held"
                 );
             }
             Err(error) => store_failed("release", &error),
@@ -536,6 +549,7 @@ where
         outcome("uncached");
         #[cfg(feature = "tracing")]
         tracing::warn!("response is streaming or over the cache cap, returning it uncached");
+        settle_uncached(guard, settings.completed_ttl).await;
         return Ok(Response::from_parts(parts, body));
     }
     let bytes = match Limited::new(body, settings.max_body_size).collect().await {
@@ -544,6 +558,7 @@ where
             outcome("error");
             #[cfg(feature = "tracing")]
             tracing::warn!(error = %_error, "response body failed while it was read for the cache");
+            settle_uncached(guard, settings.completed_ttl).await;
             return Ok(IdempotencyRejection::ResponseBodyFailed.render());
         }
     };
@@ -572,6 +587,24 @@ where
         }
     }
     Ok(Response::from_parts(parts, ResBody::from(bytes)))
+}
+
+/// Completes the key with the 409 a retry gets when the handler ran and its response is not kept.
+async fn settle_uncached<S: IdempotencyStore>(
+    guard: ClaimGuard<'_, TimeoutStore<S>>,
+    completed_ttl: Duration,
+) {
+    let (parts, body) = IdempotencyRejection::ResponseNotCached
+        .render()
+        .into_parts();
+    let marker = CachedResponse::new(
+        parts.status.as_u16(),
+        storable_headers(&parts.headers),
+        body,
+    );
+    if let Err(error) = guard.complete_or_reclaim(marker, completed_ttl).await {
+        store_failed("completion", &error);
+    }
 }
 
 /// Returns the method, the path, and the query of the request.
@@ -650,16 +683,6 @@ fn replay<B: From<Bytes>>(cached: CachedResponse) -> Response<B> {
     }
     headers.insert(REPLAYED, HeaderValue::from_static("true"));
     response
-}
-
-/// Returns true if the handler set no-store in the cache-control header of its response.
-fn declines_caching(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(header::CACHE_CONTROL)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
 }
 
 pin_project_lite::pin_project! {
@@ -815,11 +838,11 @@ const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 /// Copies the headers worth replaying into [`Metadata`].
 ///
 /// Hop-by-hop headers describe the connection that delivered the response, and the date header
-/// is set afresh by the server, so neither is stored.
+/// is set afresh by the server, so neither is stored. A cookie is not stored either.
 fn storable_headers(headers: &HeaderMap) -> Metadata {
     headers
         .iter()
-        .filter(|(name, _)| !is_connection_specific(name))
+        .filter(|(name, _)| !is_never_stored(name))
         .map(|(name, value)| {
             (
                 name.as_str().to_owned(),
@@ -829,8 +852,8 @@ fn storable_headers(headers: &HeaderMap) -> Metadata {
         .collect()
 }
 
-/// Returns `true` if a header describes the connection rather than the response.
-fn is_connection_specific(name: &HeaderName) -> bool {
+/// Returns `true` if a header describes the connection or sets a cookie.
+fn is_never_stored(name: &HeaderName) -> bool {
     [
         header::CONNECTION,
         KEEP_ALIVE,
@@ -841,6 +864,7 @@ fn is_connection_specific(name: &HeaderName) -> bool {
         header::TRANSFER_ENCODING,
         header::UPGRADE,
         header::DATE,
+        header::SET_COOKIE,
     ]
     .contains(name)
 }
@@ -1416,11 +1440,11 @@ mod service_tests {
     }
 
     #[tokio::test]
-    async fn no_store_response_is_not_cached_and_frees_key() {
+    async fn unprocessed_response_frees_key() {
         let handler = Handler::new(|_| async {
             Response::builder()
                 .status(StatusCode::BAD_REQUEST)
-                .header(header::CACHE_CONTROL, "no-store")
+                .extension(Unprocessed)
                 .body(TestBody::from("invalid offer"))
                 .expect("valid response")
         });
@@ -1438,7 +1462,43 @@ mod service_tests {
     }
 
     #[tokio::test]
-    async fn response_larger_than_the_cache_cap_is_returned_and_keeps_claim() {
+    async fn unauthorized_response_frees_key() {
+        let handler = Handler::answering(StatusCode::UNAUTHORIZED, "token expired");
+        let service = IdempotencyLayer::new(store())
+            .without_principal()
+            .layer(handler.clone());
+
+        let Ok(first) = service.clone().oneshot(post(Some(KEY), "{}")).await;
+        let Ok(second) = service.oneshot(post(Some(KEY), "{}")).await;
+
+        assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(second.status(), StatusCode::UNAUTHORIZED);
+        assert!(!replayed(&second));
+        assert_eq!(handler.runs(), 2);
+    }
+
+    #[tokio::test]
+    async fn replay_omits_set_cookie() {
+        let handler = Handler::new(|_| async {
+            Response::builder()
+                .header(header::SET_COOKIE, "session=abc")
+                .body(TestBody::from("done"))
+                .expect("valid response")
+        });
+        let service = IdempotencyLayer::new(store())
+            .without_principal()
+            .layer(handler.clone());
+
+        let Ok(first) = service.clone().oneshot(post(Some(KEY), "{}")).await;
+        let Ok(second) = service.oneshot(post(Some(KEY), "{}")).await;
+
+        assert!(first.headers().contains_key(header::SET_COOKIE));
+        assert!(replayed(&second));
+        assert!(!second.headers().contains_key(header::SET_COOKIE));
+    }
+
+    #[tokio::test]
+    async fn oversized_response_is_returned_and_settles_key() {
         let handler = Handler::answering(StatusCode::OK, "1234567");
         let service = IdempotencyLayer::new(store())
             .without_principal()
@@ -1451,11 +1511,12 @@ mod service_tests {
         assert_eq!(first.status(), StatusCode::OK);
         assert_eq!(&body(first).await[..], b"1234567");
         assert_eq!(second.status(), StatusCode::CONFLICT);
+        assert_eq!(rejection(&second), Some("response-not-cached"));
         assert_eq!(handler.runs(), 1);
     }
 
     #[tokio::test]
-    async fn response_body_failure_is_server_error_and_keeps_claim() {
+    async fn response_body_failure_is_server_error_and_settles_key() {
         let handler = Handler::new(|_| async { Response::new(TestBody::Failing) });
         let service = IdempotencyLayer::new(store())
             .without_principal()
@@ -1467,6 +1528,7 @@ mod service_tests {
         assert_eq!(first.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(rejection(&first), Some("response-body-failed"));
         assert_eq!(second.status(), StatusCode::CONFLICT);
+        assert_eq!(rejection(&second), Some("response-not-cached"));
         assert_eq!(handler.runs(), 1);
     }
 

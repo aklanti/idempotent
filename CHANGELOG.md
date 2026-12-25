@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Accept only visible ASCII in a key, a scope and a store prefix, where spaces and non-ASCII characters were accepted
 - Remove `Operation`; `fingerprint`, `fingerprint_with` and `FingerprintStrategy::compute` take the operation as `&str`
 - Remove the `Send + Sync + 'static` supertraits of `FingerprintStrategy`; `IdempotencyLayer::fingerprint_strategy` asks for them
+- Add a second type parameter to `ExecutionError`, the side effect's own error type, which `SideEffect` now contains unboxed; `execute_or_replay` takes a side effect with any error type, and `into_side_effect_error` is removed
+- Replace `ExecutionError::Payload` with `Encode`, for a response that could not be encoded after the side effect ran, and `Decode`, for a cached response that could not be read back before anything ran
+- Mark the outcomes, the builders and the guards `#[must_use]`
+- Free the key for a response with the new `middleware::Unprocessed` extension, where `cache-control: no-store` freed it; a `no-store` response is cached
+- Free the key for a 401, 425 or 429 response, where it was cached
+- Stop storing and replaying a `set-cookie` header
 
 ### Fixes
 
@@ -33,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Try a completion once more after a store error, where one failed write left the response uncached and the retry after the lease ran the side effect again
 - Free a claim in the memory store when nobody received its token
 - Renew the lease of a guard from `try_insert`, where the builder's `keep_alive` was ignored
+- Complete the key with a 409, `IdempotencyRejection::ResponseNotCached`, for a response that is streaming, over the cap or fails to read, where the claim lapsed and a later retry ran the handler again
 
 ### Features
 
@@ -40,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add `complete_or_reclaim` to both guards, with its `CacheOutcome`
 - Implement `FromStr`, `TryFrom<String>`, `AsRef<str>`, `Borrow<str>` and `Ord` for `IdempotencyKey`, and `From<IdempotencyKey>` for `String`
 - Add `Fingerprint::get`, and `with_fingerprint` on both claim builders for a fingerprint computed elsewhere
+- Implement `Debug` for the builders, the guards and the claim outcomes, `Clone`, `PartialEq` and `Eq` for `Error`, `MemoryStoreError`, `ExecutionOutcome` and `CacheOutcome`, and `Hash` for `FencingToken` and `Fingerprint`
+- Implement `Extend` and `IntoIterator` for `Metadata`, add `len` and `is_empty`, and take `impl Into<Bytes>` in `append`
 
 ## [3.0.0](https://github.com/aklanti/idempotent/compare/v2.0.0...v3.0.0) - 2026-07-11
 

@@ -1,5 +1,6 @@
 //! The claim builders and the outcomes of claiming a key.
 
+use std::fmt;
 use std::time::Duration;
 
 #[cfg(feature = "json")]
@@ -27,18 +28,31 @@ use crate::guard::CacheOutcome;
 use crate::store::InsertResult;
 
 /// The state of the builder without the fingerprint.
+#[derive(Debug)]
 pub struct NoFingerprint;
 
 /// The state of the builder with the fingerprint.
+#[derive(Debug)]
 pub struct WithFingerprint(Fingerprint);
 
 /// A builder for a claim.
+#[must_use = "a claim builder does nothing until `try_insert` or `execute_or_replay` runs"]
 pub struct ClaimBuilder<'store, S: IdempotencyStore, State = NoFingerprint> {
     store: &'store S,
     key: &'store IdempotencyKey,
     processing_ttl: Duration,
     keep_alive: Option<Duration>,
     state: State,
+}
+
+impl<S: IdempotencyStore, State> fmt::Debug for ClaimBuilder<'_, S, State> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClaimBuilder")
+            .field("key", &self.key)
+            .field("processing_ttl", &self.processing_ttl)
+            .field("keep_alive", &self.keep_alive)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'store, S: IdempotencyStore> ClaimBuilder<'store, S, NoFingerprint> {
@@ -146,15 +160,15 @@ impl<'store, S: IdempotencyStore> ClaimBuilder<'store, S, WithFingerprint> {
     /// # Errors
     ///
     /// Returns an error if the side effect fails, or if a store operation fails.
-    pub async fn execute_or_replay<Response, F, Fut>(
+    pub async fn execute_or_replay<Response, E, F, Fut>(
         self,
         completed_ttl: Duration,
         side_effect: F,
-    ) -> Result<ExecutionOutcome<Response>, ExecutionError<S::Error>>
+    ) -> Result<ExecutionOutcome<Response>, ExecutionError<S::Error, E>>
     where
         Response: Cacheable,
         F: FnOnce(FencingToken) -> Fut,
-        Fut: Future<Output = Result<Response, Box<dyn std::error::Error + Send + Sync>>>,
+        Fut: Future<Output = Result<Response, E>>,
     {
         match self.try_insert().await.map_err(ExecutionError::Store)? {
             ClaimOutcome::Claimed(guard) => {
@@ -164,7 +178,7 @@ impl<'store, S: IdempotencyStore> ClaimBuilder<'store, S, WithFingerprint> {
                     .map_err(ExecutionError::SideEffect)?;
                 let encoded = value
                     .to_response()
-                    .map_err(|error| ExecutionError::Payload(error.into()))?;
+                    .map_err(|error| ExecutionError::Encode(error.into()))?;
                 let cached = guard
                     .complete_or_reclaim(encoded.clone(), completed_ttl)
                     .await;
@@ -190,8 +204,18 @@ impl<'store, S: IdempotencyStore> ClaimBuilder<'store, S, WithFingerprint> {
 
 /// A builder for a claim whose side effect produces a value rather than a response.
 #[cfg(feature = "json")]
+#[must_use = "a claim builder does nothing until `execute_or_replay` runs"]
 pub struct JsonClaimBuilder<'store, S: IdempotencyStore> {
     claim: ClaimBuilder<'store, S, WithFingerprint>,
+}
+
+#[cfg(feature = "json")]
+impl<S: IdempotencyStore> fmt::Debug for JsonClaimBuilder<'_, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsonClaimBuilder")
+            .field("claim", &self.claim)
+            .finish()
+    }
 }
 
 #[cfg(feature = "json")]
@@ -215,15 +239,15 @@ impl<'store, S: IdempotencyStore> JsonClaimBuilder<'store, S> {
     /// # Errors
     ///
     /// Returns an error if the side effect fails, or if a store operation fails.
-    pub async fn execute_or_replay<T, F, Fut>(
+    pub async fn execute_or_replay<T, E, F, Fut>(
         self,
         completed_ttl: Duration,
         side_effect: F,
-    ) -> Result<ExecutionOutcome<T>, ExecutionError<S::Error>>
+    ) -> Result<ExecutionOutcome<T>, ExecutionError<S::Error, E>>
     where
         T: Serialize + DeserializeOwned,
         F: FnOnce(FencingToken) -> Fut,
-        Fut: Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>>,
+        Fut: Future<Output = Result<T, E>>,
     {
         let outcome = self
             .claim
@@ -247,6 +271,9 @@ impl<'store, S: IdempotencyStore> JsonClaimBuilder<'store, S> {
 /// # use idempotent::IdempotencyStore;
 /// # use idempotent::Metadata;
 /// # use idempotent::memory::MemoryStore;
+/// # async fn issue() -> std::io::Result<CachedResponse> {
+/// #     Ok(CachedResponse::new(201, Metadata::new(), b"issued".to_vec().into()))
+/// # }
 /// # #[tokio::main]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let store = MemoryStore::builder().try_build()?;
@@ -257,25 +284,30 @@ impl<'store, S: IdempotencyStore> JsonClaimBuilder<'store, S> {
 ///     store
 ///         .claim_owned(key, Duration::from_secs(30))
 ///         .fingerprint("POST /credentials/issue", b"{}")
-///         .execute_or_replay(Duration::from_secs(60), |_token| async {
-///             Ok(CachedResponse::new(
-///                 201,
-///                 Metadata::new(),
-///                 b"issued".to_vec().into(),
-///             ))
-///         }),
+///         .execute_or_replay(Duration::from_secs(60), |_token| issue()),
 /// )
 /// .await??;
 /// assert!(matches!(outcome, ExecutionOutcome::Executed(_)));
 /// # Ok(())
 /// # }
 /// ```
+#[must_use = "a claim builder does nothing until `try_insert` or `execute_or_replay` runs"]
 pub struct OwnedClaimBuilder<S: IdempotencyStore, State = NoFingerprint> {
     store: S,
     key: IdempotencyKey,
     processing_ttl: Duration,
     keep_alive: Option<Duration>,
     state: State,
+}
+
+impl<S: IdempotencyStore, State> fmt::Debug for OwnedClaimBuilder<S, State> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedClaimBuilder")
+            .field("key", &self.key)
+            .field("processing_ttl", &self.processing_ttl)
+            .field("keep_alive", &self.keep_alive)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: IdempotencyStore> OwnedClaimBuilder<S, NoFingerprint> {
@@ -372,15 +404,15 @@ impl<S: IdempotencyStore> OwnedClaimBuilder<S, WithFingerprint> {
     /// # Errors
     ///
     /// Returns an error if the side effect fails, or if a store operation fails.
-    pub async fn execute_or_replay<Response, F, Fut>(
+    pub async fn execute_or_replay<Response, E, F, Fut>(
         self,
         completed_ttl: Duration,
         side_effect: F,
-    ) -> Result<ExecutionOutcome<Response>, ExecutionError<S::Error>>
+    ) -> Result<ExecutionOutcome<Response>, ExecutionError<S::Error, E>>
     where
         Response: Cacheable,
         F: FnOnce(FencingToken) -> Fut,
-        Fut: Future<Output = Result<Response, Box<dyn std::error::Error + Send + Sync>>>,
+        Fut: Future<Output = Result<Response, E>>,
     {
         let claim = ClaimBuilder {
             store: &self.store,
@@ -405,8 +437,18 @@ impl<S: IdempotencyStore> OwnedClaimBuilder<S, WithFingerprint> {
 
 /// A builder for an owned claim whose side effect produces a value rather than a response.
 #[cfg(feature = "json")]
+#[must_use = "a claim builder does nothing until `execute_or_replay` runs"]
 pub struct OwnedJsonClaimBuilder<S: IdempotencyStore> {
     claim: OwnedClaimBuilder<S, WithFingerprint>,
+}
+
+#[cfg(feature = "json")]
+impl<S: IdempotencyStore> fmt::Debug for OwnedJsonClaimBuilder<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedJsonClaimBuilder")
+            .field("claim", &self.claim)
+            .finish()
+    }
 }
 
 #[cfg(feature = "json")]
@@ -430,15 +472,15 @@ impl<S: IdempotencyStore> OwnedJsonClaimBuilder<S> {
     /// # Errors
     ///
     /// Returns an error if the side effect fails, or if a store operation fails.
-    pub async fn execute_or_replay<T, F, Fut>(
+    pub async fn execute_or_replay<T, E, F, Fut>(
         self,
         completed_ttl: Duration,
         side_effect: F,
-    ) -> Result<ExecutionOutcome<T>, ExecutionError<S::Error>>
+    ) -> Result<ExecutionOutcome<T>, ExecutionError<S::Error, E>>
     where
         T: Serialize + DeserializeOwned,
         F: FnOnce(FencingToken) -> Fut,
-        Fut: Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>>,
+        Fut: Future<Output = Result<T, E>>,
     {
         let outcome = self
             .claim
@@ -451,6 +493,7 @@ impl<S: IdempotencyStore> OwnedJsonClaimBuilder<S> {
 }
 
 /// The outcome of a borrowed claim.
+#[must_use = "a claimed key stays claimed until its lease ends"]
 pub enum ClaimOutcome<'store, S: IdempotencyStore> {
     /// The key was claimed.
     Claimed(ClaimGuard<'store, S>),
@@ -464,6 +507,7 @@ pub enum ClaimOutcome<'store, S: IdempotencyStore> {
 }
 
 /// Owned [`ClaimOutcome`] returned by [`OwnedClaimBuilder::try_insert`].
+#[must_use = "a claimed key stays claimed until its lease ends"]
 pub enum OwnedClaimOutcome<S: IdempotencyStore> {
     /// The key was claimed.
     Claimed(OwnedClaimGuard<S>),
@@ -476,11 +520,44 @@ pub enum OwnedClaimOutcome<S: IdempotencyStore> {
     },
 }
 
+impl<S: IdempotencyStore> fmt::Debug for ClaimOutcome<'_, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Claimed(guard) => f.debug_tuple("Claimed").field(guard).finish(),
+            Self::Exists {
+                existing,
+                fingerprint,
+            } => f
+                .debug_struct("Exists")
+                .field("existing", existing)
+                .field("fingerprint", fingerprint)
+                .finish(),
+        }
+    }
+}
+
+impl<S: IdempotencyStore> fmt::Debug for OwnedClaimOutcome<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Claimed(guard) => f.debug_tuple("Claimed").field(guard).finish(),
+            Self::Exists {
+                existing,
+                fingerprint,
+            } => f
+                .debug_struct("Exists")
+                .field("existing", existing)
+                .field("fingerprint", fingerprint)
+                .finish(),
+        }
+    }
+}
+
 /// Result of [`ClaimBuilder::execute_or_replay`] and [`OwnedClaimBuilder::execute_or_replay`].
 ///
 /// `Response` is what the side effect produced, a [`CachedResponse`] unless the side effect
 /// returned another [`Cacheable`] payload.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "the outcome says whether the side effect ran and whether its response is cached"]
 pub enum ExecutionOutcome<Response = CachedResponse> {
     /// First time execution of the side effect and its response was cached.
     Executed(Response),
@@ -524,13 +601,7 @@ impl<Response> ExecutionOutcome<Response> {
 
 /// Error when executing or replaying the operation.
 #[derive(Debug, thiserror::Error)]
-pub enum ExecutionError<StoreError> {
-    /// The store failed before the side effect ran.
-    #[error("store operation failed")]
-    Store(#[source] StoreError),
-    /// The side effect returned an error.
-    #[error("side effect failed")]
-    SideEffect(#[source] Box<dyn std::error::Error + Send + Sync>),
+pub enum ExecutionError<StoreError, SideEffectError> {
     /// The store failed after the side effect ran, and the response may not be cached.
     #[error("completion failed after the side effect ran")]
     Completion {
@@ -540,40 +611,26 @@ pub enum ExecutionError<StoreError> {
         /// The response the side effect produced, in its cached form.
         response: CachedResponse,
     },
-    /// The payload could not be encoded for the cache, or a cached one could not be decoded.
-    #[error("the payload could not be encoded or decoded")]
-    Payload(#[source] Box<dyn std::error::Error + Send + Sync>),
-}
-
-impl<StoreError> ExecutionError<StoreError> {
-    /// Returns the side effect's own error when it has type `T`, or this error unchanged.
-    ///
-    /// The side effect's error is boxed on the way out, and this takes it back out of the box.
-    ///
-    /// # Errors
-    ///
-    /// Returns this error when it came from elsewhere, or when the side effect's error has
-    /// another type.
-    pub fn into_side_effect_error<T>(self) -> Result<T, Self>
-    where
-        T: std::error::Error + Send + Sync + 'static,
-    {
-        let Self::SideEffect(error) = self else {
-            return Err(self);
-        };
-        match error.downcast::<T>() {
-            Ok(error) => Ok(*error),
-            Err(error) => Err(Self::SideEffect(error)),
-        }
-    }
+    /// A cached response is unreadable as the type the retry expects. The side effect did not run.
+    #[error("cached response could not be decoded")]
+    Decode(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The side effect ran, and its response is not cached.
+    #[error("response could not be encoded after the side effect ran")]
+    Encode(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The side effect returned an error.
+    #[error("side effect failed")]
+    SideEffect(#[source] SideEffectError),
+    /// The store failed before the side effect ran.
+    #[error("store operation failed")]
+    Store(#[source] StoreError),
 }
 
 /// Maps the result of caching to an execution outcome.
-fn cached_outcome<Response, StoreError>(
+fn cached_outcome<Response, StoreError, SideEffectError>(
     cached: Result<CacheOutcome, StoreError>,
     value: Response,
     encoded: CachedResponse,
-) -> Result<ExecutionOutcome<Response>, ExecutionError<StoreError>> {
+) -> Result<ExecutionOutcome<Response>, ExecutionError<StoreError, SideEffectError>> {
     match cached {
         Ok(CacheOutcome::Cached) => Ok(ExecutionOutcome::Executed(value)),
         Ok(CacheOutcome::Uncached { rejection, replay }) => Ok(ExecutionOutcome::Fenced {
@@ -589,13 +646,13 @@ fn cached_outcome<Response, StoreError>(
 }
 
 /// Decodes the key's existing entry into an execution outcome.
-fn replayed<Response: Cacheable, StoreError>(
+fn replayed<Response: Cacheable, StoreError, SideEffectError>(
     replay: ReplayOutcome,
-) -> Result<ExecutionOutcome<Response>, ExecutionError<StoreError>> {
+) -> Result<ExecutionOutcome<Response>, ExecutionError<StoreError, SideEffectError>> {
     let outcome = match replay {
         ReplayOutcome::Replayed(cached) => ExecutionOutcome::Replayed(
             Response::from_response(cached)
-                .map_err(|error| ExecutionError::Payload(error.into()))?,
+                .map_err(|error| ExecutionError::Decode(error.into()))?,
         ),
         ReplayOutcome::InFlight => ExecutionOutcome::InFlight,
         ReplayOutcome::FingerprintMismatch => ExecutionOutcome::FingerprintMismatch,
@@ -642,12 +699,20 @@ mod tests {
             .expect("build memory store")
     }
 
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct Failed(&'static str);
+
     fn created(body: &'static [u8]) -> CachedResponse {
         CachedResponse {
             status_code: 201,
             metadata: Metadata::new(),
             body: body.into(),
         }
+    }
+
+    fn ran(body: &'static [u8]) -> Result<CachedResponse, Failed> {
+        Ok(created(body))
     }
 
     #[tokio::test]
@@ -658,7 +723,7 @@ mod tests {
         let first = store
             .claim(&key, Duration::ZERO)
             .fingerprint(OPERATION, b"{}")
-            .execute_or_replay(COMPLETED_TTL, |_token| async move { Ok(created(b"first")) })
+            .execute_or_replay(COMPLETED_TTL, |_token| async move { ran(b"first") })
             .await
             .expect("execute");
         let ExecutionOutcome::Fenced {
@@ -675,10 +740,7 @@ mod tests {
         let second: ExecutionOutcome = store
             .claim(&key, PROCESSING_TTL)
             .fingerprint(OPERATION, b"{}")
-            .execute_or_replay(
-                COMPLETED_TTL,
-                |_token| async move { Ok(created(b"second")) },
-            )
+            .execute_or_replay(COMPLETED_TTL, |_token| async move { ran(b"second") })
             .await
             .expect("execute again");
         let ExecutionOutcome::Executed(response) = second else {
@@ -705,12 +767,13 @@ mod tests {
                         .claim(key, PROCESSING_TTL)
                         .fingerprint(OPERATION, b"{}")
                         .try_insert()
-                        .await?;
+                        .await
+                        .expect("claim");
                     let ClaimOutcome::Claimed(guard) = outcome else {
-                        return Err("expected the expired key to be reclaimed".into());
+                        return Err(Failed("expected the expired key to be reclaimed"));
                     };
                     *slot = Some(guard);
-                    Ok(created(b"first"))
+                    ran(b"first")
                 }
             })
             .await
@@ -739,7 +802,7 @@ mod tests {
             .claim(&key, PROCESSING_TTL)
             .fingerprint(OPERATION, b"{}")
             .execute_or_replay(COMPLETED_TTL, |_token| async move {
-                Err("the side effect must not re-run on a replay".into())
+                Err(Failed("the side effect must not re-run on a replay"))
             })
             .await
             .expect("replay");
@@ -765,13 +828,11 @@ mod tests {
                     let winner: ExecutionOutcome = store
                         .claim(key, PROCESSING_TTL)
                         .fingerprint(OPERATION, b"{}")
-                        .execute_or_replay(
-                            COMPLETED_TTL,
-                            |_token| async move { Ok(created(b"winner")) },
-                        )
-                        .await?;
+                        .execute_or_replay(COMPLETED_TTL, |_token| async move { ran(b"winner") })
+                        .await
+                        .expect("execute");
                     assert!(matches!(winner, ExecutionOutcome::Executed(_)));
-                    Ok(created(b"late"))
+                    ran(b"late")
                 }
             })
             .await
@@ -825,7 +886,7 @@ mod tests {
             .claim(&key, PROCESSING_TTL)
             .fingerprint(OPERATION, b"{}")
             .execute_or_replay(COMPLETED_TTL, |_token| async move {
-                Err("the side effect must not run while the key is held".into())
+                Err(Failed("the side effect must not run while the key is held"))
             })
             .await
             .expect("execute");
@@ -840,7 +901,7 @@ mod tests {
         let first = store
             .claim(&key, PROCESSING_TTL)
             .fingerprint(OPERATION, b"{\"amount\": 1}")
-            .execute_or_replay(COMPLETED_TTL, |_token| async move { Ok(created(b"first")) })
+            .execute_or_replay(COMPLETED_TTL, |_token| async move { ran(b"first") })
             .await
             .expect("execute");
         assert!(matches!(first, ExecutionOutcome::Executed(_)));
@@ -849,7 +910,9 @@ mod tests {
             .claim(&key, PROCESSING_TTL)
             .fingerprint(OPERATION, b"{\"amount\": 2}")
             .execute_or_replay(COMPLETED_TTL, |_token| async move {
-                Err("the side effect must not run for a different request".into())
+                Err(Failed(
+                    "the side effect must not run for a different request",
+                ))
             })
             .await
             .expect("execute");
@@ -864,7 +927,7 @@ mod tests {
         let first = store
             .claim_owned(key.clone(), PROCESSING_TTL)
             .fingerprint(OPERATION, b"{}")
-            .execute_or_replay(COMPLETED_TTL, |_token| async move { Ok(created(b"first")) })
+            .execute_or_replay(COMPLETED_TTL, |_token| async move { ran(b"first") })
             .await
             .expect("execute");
         assert!(matches!(first, ExecutionOutcome::Executed(_)));
@@ -873,7 +936,7 @@ mod tests {
             .claim_owned(key, PROCESSING_TTL)
             .fingerprint(OPERATION, b"{}")
             .execute_or_replay(COMPLETED_TTL, |_token| async move {
-                Err("the side effect must not re-run on a replay".into())
+                Err(Failed("the side effect must not re-run on a replay"))
             })
             .await
             .expect("replay");
@@ -892,7 +955,7 @@ mod tests {
             .claim_owned(key.clone(), PROCESSING_TTL)
             .fingerprint(OPERATION, b"{}")
             .execute_or_replay(COMPLETED_TTL, |_token| async move {
-                Err::<CachedResponse, _>("boom".into())
+                Err::<CachedResponse, _>(Failed("boom"))
             })
             .await;
         assert!(matches!(failed, Err(ExecutionError::SideEffect(_))));
@@ -916,7 +979,7 @@ mod tests {
             .fingerprint(OPERATION, b"{}")
             .execute_or_replay(COMPLETED_TTL, |_token| async move {
                 tokio::time::sleep(PROCESSING_TTL).await;
-                Ok(created(b"cancelled"))
+                ran(b"cancelled")
             });
         tokio::time::timeout(Duration::from_secs(1), execution)
             .await
@@ -948,7 +1011,7 @@ mod tests {
             store
                 .claim_owned(key, PROCESSING_TTL)
                 .fingerprint(OPERATION, b"{}")
-                .execute_or_replay(COMPLETED_TTL, |_token| async move { Ok(created(b"moved")) }),
+                .execute_or_replay(COMPLETED_TTL, |_token| async move { ran(b"moved") }),
         );
     }
 
@@ -977,7 +1040,7 @@ mod tests {
                     while store.is_healthy() {
                         tokio::task::yield_now().await;
                     }
-                    Ok(created(b"lost"))
+                    ran(b"lost")
                 }
             })
             .await;
@@ -999,7 +1062,7 @@ mod tests {
             .fingerprint(OPERATION, b"{}")
             .execute_or_replay(COMPLETED_TTL, |_token| async move {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                Ok(created(b"slow"))
+                ran(b"slow")
             })
             .await
             .expect("execute");
@@ -1009,7 +1072,7 @@ mod tests {
             .claim(&key, Duration::from_secs(1))
             .fingerprint(OPERATION, b"{}")
             .execute_or_replay(COMPLETED_TTL, |_token| async move {
-                Err("the side effect must not re-run on a replay".into())
+                Err(Failed("the side effect must not re-run on a replay"))
             })
             .await
             .expect("replay");
@@ -1040,15 +1103,18 @@ mod tests {
                 async move {
                     // The renewal holds the key past its one second lease, until the ceiling.
                     tokio::time::sleep(Duration::from_millis(1_200)).await;
-                    assert!(matches!(claim().await?, ClaimOutcome::Exists { .. }));
+                    assert!(matches!(
+                        claim().await.expect("claim"),
+                        ClaimOutcome::Exists { .. }
+                    ));
 
                     // Past the ceiling the lease lapses, so the next attempt takes the key.
                     tokio::time::sleep(Duration::from_secs(5)).await;
-                    let ClaimOutcome::Claimed(guard) = claim().await? else {
-                        return Err("expected the lapsed key to be free".into());
+                    let ClaimOutcome::Claimed(guard) = claim().await.expect("claim") else {
+                        return Err(Failed("expected the lapsed key to be free"));
                     };
                     *slot = Some(guard);
-                    Ok(created(b"late"))
+                    ran(b"late")
                 }
             })
             .await
@@ -1077,9 +1143,12 @@ mod json_tests {
     use serde::Serialize;
 
     use super::ClaimOutcome;
+    use super::ExecutionError;
     use super::ExecutionOutcome;
+    use crate::CachedResponse;
     use crate::IdempotencyKey;
     use crate::IdempotencyStore;
+    use crate::Metadata;
     use crate::fencing_token::Rejection;
     use crate::store::memory::MemoryStore;
 
@@ -1100,6 +1169,10 @@ mod json_tests {
         MemoryStore::builder().try_build().expect("memory store")
     }
 
+    fn signed(value: Issued) -> Result<Issued, SignerDown> {
+        Ok(value)
+    }
+
     fn issued() -> Issued {
         Issued {
             credential: "signed".to_owned(),
@@ -1118,7 +1191,7 @@ mod json_tests {
             .json()
             .execute_or_replay(COMPLETED_TTL, |_token| async {
                 runs.fetch_add(1, Ordering::SeqCst);
-                Ok(issued())
+                signed(issued())
             })
             .await
             .expect("first run");
@@ -1128,7 +1201,7 @@ mod json_tests {
             .json()
             .execute_or_replay(COMPLETED_TTL, |_token| async {
                 runs.fetch_add(1, Ordering::SeqCst);
-                Err(SignerDown.into())
+                Err(SignerDown)
             })
             .await
             .expect("replay");
@@ -1162,14 +1235,14 @@ mod json_tests {
             .claim(&key, PROCESSING_TTL)
             .fingerprint(OPERATION, b"{}")
             .json()
-            .execute_or_replay(COMPLETED_TTL, |_token| async { Ok(issued()) })
+            .execute_or_replay(COMPLETED_TTL, |_token| async { signed(issued()) })
             .await
             .expect("execute");
         let reused = store
             .claim(&key, PROCESSING_TTL)
             .fingerprint(OPERATION, b"{\"other\": true}")
             .json()
-            .execute_or_replay(COMPLETED_TTL, |_token| async { Ok(issued()) })
+            .execute_or_replay(COMPLETED_TTL, |_token| async { signed(issued()) })
             .await
             .expect("execute");
 
@@ -1186,7 +1259,7 @@ mod json_tests {
             .claim_owned(key.clone(), PROCESSING_TTL)
             .fingerprint(OPERATION, b"{}")
             .json()
-            .execute_or_replay(COMPLETED_TTL, |_token| async { Err(SignerDown.into()) })
+            .execute_or_replay(COMPLETED_TTL, |_token| async { Err(SignerDown) })
             .await;
         let held = store
             .claim(&key, PROCESSING_TTL)
@@ -1195,10 +1268,35 @@ mod json_tests {
             .await
             .expect("claim");
 
-        // The side effect's own error comes back out of the box.
-        let error = failed.expect_err("the side effect failed");
-        assert!(error.into_side_effect_error::<SignerDown>().is_ok());
+        assert!(matches!(
+            failed,
+            Err(ExecutionError::SideEffect(SignerDown))
+        ));
         assert!(matches!(held, ClaimOutcome::Exists { .. }));
+    }
+
+    #[tokio::test]
+    async fn json_reports_undecodable_cached_response() {
+        let store = store();
+        let key = IdempotencyKey::try_new("offer-8f21").expect("valid key");
+        let plain: Result<CachedResponse, SignerDown> =
+            Ok(CachedResponse::new(200, Metadata::new(), "not json".into()));
+        let cached = store
+            .claim(&key, PROCESSING_TTL)
+            .fingerprint(OPERATION, b"{}")
+            .execute_or_replay(COMPLETED_TTL, |_token| async { plain })
+            .await
+            .expect("execute");
+
+        let replay: Result<ExecutionOutcome<Issued>, _> = store
+            .claim(&key, PROCESSING_TTL)
+            .fingerprint(OPERATION, b"{}")
+            .json()
+            .execute_or_replay(COMPLETED_TTL, |_token| async { Err(SignerDown) })
+            .await;
+
+        assert!(matches!(cached, ExecutionOutcome::Executed(_)));
+        assert!(matches!(replay, Err(ExecutionError::Decode(_))));
     }
 
     #[tokio::test]
@@ -1222,10 +1320,11 @@ mod json_tests {
                         .claim(key, PROCESSING_TTL)
                         .fingerprint(OPERATION, b"{}")
                         .json()
-                        .execute_or_replay(COMPLETED_TTL, |_token| async { Ok(issued()) })
-                        .await?;
+                        .execute_or_replay(COMPLETED_TTL, |_token| async { signed(issued()) })
+                        .await
+                        .expect("execute");
                     assert!(matches!(winner, ExecutionOutcome::Executed(_)));
-                    Ok(late)
+                    signed(late)
                 }
             })
             .await
@@ -1234,7 +1333,7 @@ mod json_tests {
             .claim(&key, PROCESSING_TTL)
             .fingerprint(OPERATION, b"{}")
             .json()
-            .execute_or_replay(COMPLETED_TTL, |_token| async { Err(SignerDown.into()) })
+            .execute_or_replay(COMPLETED_TTL, |_token| async { Err(SignerDown) })
             .await
             .expect("replay");
 
@@ -1271,7 +1370,7 @@ mod json_tests {
                     .await
                     .expect("claim");
                 assert!(matches!(held, ClaimOutcome::Claimed(_)));
-                Ok(issued())
+                signed(issued())
             })
             .await
             .expect("execute");
@@ -1302,7 +1401,7 @@ mod json_tests {
                         .await
                         .expect("claim");
                     assert!(matches!(held, ClaimOutcome::Claimed(_)));
-                    Ok(issued())
+                    signed(issued())
                 }
             })
             .await
@@ -1328,7 +1427,7 @@ mod json_tests {
             .execute_or_replay(COMPLETED_TTL, |_token| async {
                 runs.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                Ok(issued())
+                signed(issued())
             })
             .await
             .expect("execute");
@@ -1338,7 +1437,7 @@ mod json_tests {
             .json()
             .execute_or_replay(COMPLETED_TTL, |_token| async {
                 runs.fetch_add(1, Ordering::SeqCst);
-                Err(SignerDown.into())
+                Err(SignerDown)
             })
             .await
             .expect("replay");

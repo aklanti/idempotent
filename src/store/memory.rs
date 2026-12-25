@@ -230,6 +230,8 @@ impl IdempotencyStore for MemoryStore {
 }
 
 /// Memory store builder.
+#[derive(Debug)]
+#[must_use = "a store builder does nothing until `try_build` runs"]
 pub struct MemoryStoreBuilder {
     buffer: usize,
     sweep_interval: Duration,
@@ -357,7 +359,7 @@ mod tests {
         };
 
         let completed = entry.complete(response, TTL);
-        store.complete(key.clone(), completed, fencing_token);
+        let _ = store.complete(key.clone(), completed, fencing_token);
 
         let second = store.try_insert(
             key,
@@ -419,7 +421,7 @@ mod tests {
 
         let completed = entry.complete(response, TTL);
         let wrong_token = FencingToken::new(0, u64::MAX);
-        store.complete(key.clone(), completed, wrong_token);
+        let _ = store.complete(key.clone(), completed, wrong_token);
 
         let second = store.try_insert(key, IdempotencyEntry::new(fingerprint, TTL));
         expect_that!(
@@ -449,7 +451,7 @@ mod tests {
             panic!("expected fencing token");
         };
 
-        store.remove(&key, fencing_token);
+        let _ = store.remove(&key, fencing_token);
 
         let entry = IdempotencyEntry::new(fingerprint, TTL);
         let second = store.try_insert(key, entry);
@@ -472,7 +474,7 @@ mod tests {
             panic!("expected a fresh claim");
         };
         let completed = IdempotencyEntry::new(fingerprint, TTL).complete(response(b"kept"), TTL);
-        store.complete(key.clone(), completed, fencing_token);
+        let _ = store.complete(key.clone(), completed, fencing_token);
 
         let removed = store.remove(&key, fencing_token);
 
@@ -522,11 +524,11 @@ mod tests {
         let expired = IdempotencyKey::try_new("lumumba").expect("valid key");
         let live = IdempotencyKey::try_new("achebe").expect("valid key");
         let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
-        store.try_insert(
+        let _ = store.try_insert(
             expired.clone(),
             IdempotencyEntry::new(fingerprint, Duration::ZERO),
         );
-        store.try_insert(live.clone(), IdempotencyEntry::new(fingerprint, TTL));
+        let _ = store.try_insert(live.clone(), IdempotencyEntry::new(fingerprint, TTL));
 
         std::thread::sleep(Duration::from_millis(1));
         store.sweep();
@@ -673,11 +675,11 @@ mod tests {
         let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let first = IdempotencyKey::try_new("achebe").expect("valid key");
         let second = IdempotencyKey::try_new("soyinka").expect("valid key");
-        store
+        let _ = store
             .try_insert(&first, IdempotencyEntry::new(fingerprint, TTL))
             .await
             .expect("claim");
-        store
+        let _ = store
             .try_insert(&second, IdempotencyEntry::new(fingerprint, TTL))
             .await
             .expect("claim");

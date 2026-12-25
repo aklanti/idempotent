@@ -1,6 +1,6 @@
 /// The error type for operations on the in-memory store.
 #[non_exhaustive]
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MemoryStoreError {
     /// The background task has stopped.
     #[error("memory store task stopped")]

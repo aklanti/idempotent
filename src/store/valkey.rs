@@ -352,11 +352,22 @@ fn ttl_millis(ttl: Duration) -> u128 {
 }
 
 /// A [`ValkeyStore`] builder.
+#[must_use = "a store builder does nothing until `try_build` runs"]
 pub struct ValkeyStoreBuilder {
     source: Source,
     prefix: Option<String>,
     connection_timeout: Duration,
     response_timeout: Duration,
+}
+
+impl fmt::Debug for ValkeyStoreBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValkeyStoreBuilder")
+            .field("prefix", &self.prefix)
+            .field("connection_timeout", &self.connection_timeout)
+            .field("response_timeout", &self.response_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The connection source the builder resolves at build time.

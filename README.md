@@ -40,12 +40,12 @@ use idempotent::IdempotencyStore;
 use idempotent::Metadata;
 
 /// Signs the credential and returns it as the response to cache.
-async fn issue_credential() -> CachedResponse {
-    CachedResponse::new(
+async fn issue_credential() -> std::io::Result<CachedResponse> {
+    Ok(CachedResponse::new(
         201,
         Metadata::new(),
         br#"{"type": "UniversityDegreeCredential", "proof": "..."}"#.to_vec().into(),
-    )
+    ))
 }
 
 #[tokio::main]
@@ -57,9 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let outcome = store
         .claim(&key, Duration::from_secs(30))
         .fingerprint("POST /credentials/issue", request)
-        .execute_or_replay(Duration::from_secs(24 * 60 * 60), |_token| async {
-            Ok(issue_credential().await)
-        })
+        .execute_or_replay(Duration::from_secs(24 * 60 * 60), |_token| issue_credential())
         .await?;
 
     match outcome {
@@ -96,7 +94,7 @@ struct Credential {
     id: String,
 }
 
-async fn sign() -> Result<Credential, Box<dyn std::error::Error + Send + Sync>> {
+async fn sign() -> std::io::Result<Credential> {
     Ok(Credential { id: "cred-1".to_owned() })
 }
 
@@ -123,7 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Returning `Json(value)` from the side effect does the same thing without the builder step, and any type can be cached by implementing `Cacheable`. A failing side effect is boxed on the way out, and `ExecutionError::into_side_effect_error` takes it back out.
+Returning `Json(value)` from the side effect does the same thing without the builder step, and any type can be cached by implementing `Cacheable`. A failing side effect comes back in `ExecutionError::SideEffect` with its own error type.
 
 ### Owned claims
 
@@ -271,7 +269,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The layer does not wrap a service until you say where principals come from. `principal` binds every key to the principal a hook finds, so one client cannot replay another's response, and `without_principal` declares a single client. Outside the layer, `IdempotencyKey::with_principal` builds the same key. Everything the handler returns is cached, failures included. A handler that rejected a request before doing anything marks its response `cache-control: no-store`, and the layer frees the key. A handler that outlives its lease can lose the key to another request. It then sends that request's cached response, or 409 while it is still running, rather than its own. The [middleware module docs][url-middleware] cover capacity, limits, and shutdown.
+The layer does not wrap a service until you say where principals come from. `principal` binds every key to the principal a hook finds, so one client cannot replay another's response, and `without_principal` declares a single client. Outside the layer, `IdempotencyKey::with_principal` builds the same key. Everything the handler returns is cached, failures included. A handler that rejected a request before doing anything puts `Unprocessed` in its response's extensions, and the layer frees the key, as it does for a 401, 425 or 429. A `set-cookie` header is never stored. A handler that outlives its lease can lose the key to another request. It then sends that request's cached response, or 409 while it is still running, rather than its own. The [middleware module docs][url-middleware] cover capacity, limits, and shutdown.
 
 ## Optional features
 

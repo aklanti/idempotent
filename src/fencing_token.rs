@@ -1,7 +1,7 @@
 //! Fencing tokens and fenced-operation outcomes.
 
 /// A token issued when a key is claimed.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FencingToken {
     /// The lifetime of the store process that issued the token.
@@ -19,6 +19,7 @@ impl FencingToken {
 
 /// The outcome of a fencing-guarded store operation.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[must_use = "a rejected operation wrote nothing"]
 pub enum FencedOutcome {
     /// The operation is complete and the result stored.
     Applied,
