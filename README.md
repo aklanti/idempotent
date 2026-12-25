@@ -160,7 +160,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Fingerprinting a typed request
 
-The fingerprint covers the operation and the request bytes. When the request is already a value, `fingerprint::body` hashes it through `Hash`, so field order and formatting do not matter:
+The fingerprint covers the operation and the request bytes. When the request is already a value, `fingerprint::body` hashes it through `Hash`, so the order and the formatting of the client's encoding do not matter. The bytes follow the Rust type, so a change to its fields, or a new compiler or target, changes them, and a retry of a request cached before the change gets `FingerprintMismatch`:
 
 ```rust
 use std::time::Duration;

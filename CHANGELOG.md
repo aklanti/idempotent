@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keep a completed entry on `remove`, which reports `AlreadyCompleted`; `purge` deletes one
 - Replace `keep_alive` on both guards with `run`, which drives the work and renews the lease up to the ceiling set on the builder
 - Add `replay` to `ExecutionOutcome::Fenced`, the outcome a retry gets when another attempt owns the key
+- Remove `Operation`; `fingerprint`, `fingerprint_with` and `FingerprintStrategy::compute` take the operation as `&str`
+- Remove the `Send + Sync + 'static` supertraits of `FingerprintStrategy`; `IdempotencyLayer::fingerprint_strategy` asks for them
 
 ### Fixes
 
@@ -33,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Re-export `redis` from the `valkey` module
 - Add `complete_or_reclaim` to both guards, with its `CacheOutcome`
+- Add `Fingerprint::get`, and `with_fingerprint` on both claim builders for a fingerprint computed elsewhere
 
 ## [3.0.0](https://github.com/aklanti/idempotent/compare/v2.0.0...v3.0.0) - 2026-07-11
 

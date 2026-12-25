@@ -1,23 +1,31 @@
 //! Request fingerprints and the strategies that compute them.
 
 use std::hash::Hash;
-use std::ops::Deref;
 
 use xxhash_rust::xxh3;
 
 /// A hash of the request operation and body.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Fingerprint(pub(crate) u128);
+pub struct Fingerprint(u128);
 
 impl Fingerprint {
     /// Creates a fingerprint from a precomputed 128-bit hash.
     pub const fn new(value: u128) -> Self {
         Self(value)
     }
+
+    /// Returns the 128-bit hash.
+    pub const fn get(self) -> u128 {
+        self.0
+    }
 }
 
 /// Encodes a value as fingerprint body bytes.
+///
+/// The bytes follow the value's `Hash` implementation. They change when the type's fields, their
+/// order or their types change, and std does not keep them stable across compiler versions or
+/// targets. A retry of a request cached before such a change gets a fingerprint mismatch.
 ///
 /// # Examples
 ///
@@ -49,52 +57,17 @@ pub fn body<T: Hash + ?Sized>(value: &T) -> [u8; 16] {
     hasher.digest128().to_le_bytes()
 }
 
-/// The method, the path, and the query of the request an idempotency key protects.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Operation(String);
-
-impl Deref for Operation {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<&str> for Operation {
-    fn from(operation: &str) -> Self {
-        Self(operation.to_owned())
-    }
-}
-
-impl From<String> for Operation {
-    fn from(operation: String) -> Self {
-        Self(operation)
-    }
-}
-
-#[cfg(feature = "middleware")]
-impl From<&http::request::Parts> for Operation {
-    fn from(parts: &http::request::Parts) -> Self {
-        let target = parts
-            .uri
-            .path_and_query()
-            .map_or(parts.uri.path(), http::uri::PathAndQuery::as_str);
-        Self(format!("{} {target}", parts.method))
-    }
-}
-
 /// Trait for computing request fingerprints.
-pub trait FingerprintStrategy: Send + Sync + 'static {
+pub trait FingerprintStrategy {
     /// Computes a fingerprint from the operation and the request body.
-    fn compute(&self, operation: &Operation, body: &[u8]) -> Fingerprint;
+    fn compute(&self, operation: &str, body: &[u8]) -> Fingerprint;
 }
 
 /// Default strategy using xxHash3.
 pub struct DefaultFingerprintStrategy;
 
 impl FingerprintStrategy for DefaultFingerprintStrategy {
-    fn compute(&self, operation: &Operation, body: &[u8]) -> Fingerprint {
+    fn compute(&self, operation: &str, body: &[u8]) -> Fingerprint {
         let mut hasher = xxh3::Xxh3::new();
 
         hasher.update(&(operation.len() as u64).to_le_bytes());
@@ -116,19 +89,8 @@ mod tests {
     #[gtest]
     fn field_separation_prevents_collision() {
         let strat = DefaultFingerprintStrategy;
-        let f1 = strat.compute(&"GET/ab".into(), b"");
-        let f2 = strat.compute(&"GET".into(), b"/ab");
+        let f1 = strat.compute("GET/ab", b"");
+        let f2 = strat.compute("GET", b"/ab");
         expect_that!(f1, not(eq(f2)));
-    }
-
-    #[cfg(feature = "middleware")]
-    #[test]
-    fn operation_covers_method_path_and_query() {
-        let request = http::Request::post("/charges?amount=1")
-            .body(())
-            .expect("valid request");
-        let (parts, ()) = request.into_parts();
-        let operation = Operation::from(&parts);
-        assert_eq!(&*operation, "POST /charges?amount=1");
     }
 }

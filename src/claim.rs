@@ -23,7 +23,6 @@ use crate::fencing_token::FencingToken;
 use crate::fencing_token::Rejection;
 use crate::fingerprint::DefaultFingerprintStrategy;
 use crate::fingerprint::FingerprintStrategy;
-use crate::fingerprint::Operation;
 use crate::guard::CacheOutcome;
 use crate::store::InsertResult;
 
@@ -60,7 +59,7 @@ impl<'store, S: IdempotencyStore> ClaimBuilder<'store, S, NoFingerprint> {
     /// Fingerprints the request with the default strategy.
     pub fn fingerprint(
         self,
-        operation: impl Into<Operation>,
+        operation: &str,
         body: &[u8],
     ) -> ClaimBuilder<'store, S, WithFingerprint> {
         self.fingerprint_with(&DefaultFingerprintStrategy, operation, body)
@@ -70,10 +69,17 @@ impl<'store, S: IdempotencyStore> ClaimBuilder<'store, S, NoFingerprint> {
     pub fn fingerprint_with(
         self,
         strategy: &dyn FingerprintStrategy,
-        operation: impl Into<Operation>,
+        operation: &str,
         body: &[u8],
     ) -> ClaimBuilder<'store, S, WithFingerprint> {
-        let fingerprint = strategy.compute(&operation.into(), body);
+        self.with_fingerprint(strategy.compute(operation, body))
+    }
+
+    /// Uses a fingerprint computed elsewhere.
+    pub fn with_fingerprint(
+        self,
+        fingerprint: Fingerprint,
+    ) -> ClaimBuilder<'store, S, WithFingerprint> {
         ClaimBuilder {
             store: self.store,
             key: self.key,
@@ -286,7 +292,7 @@ impl<S: IdempotencyStore> OwnedClaimBuilder<S, NoFingerprint> {
     /// Fingerprints the request with the default strategy.
     pub fn fingerprint(
         self,
-        operation: impl Into<Operation>,
+        operation: &str,
         body: &[u8],
     ) -> OwnedClaimBuilder<S, WithFingerprint> {
         self.fingerprint_with(&DefaultFingerprintStrategy, operation, body)
@@ -296,10 +302,17 @@ impl<S: IdempotencyStore> OwnedClaimBuilder<S, NoFingerprint> {
     pub fn fingerprint_with(
         self,
         strategy: &dyn FingerprintStrategy,
-        operation: impl Into<Operation>,
+        operation: &str,
         body: &[u8],
     ) -> OwnedClaimBuilder<S, WithFingerprint> {
-        let fingerprint = strategy.compute(&operation.into(), body);
+        self.with_fingerprint(strategy.compute(operation, body))
+    }
+
+    /// Uses a fingerprint computed elsewhere.
+    pub fn with_fingerprint(
+        self,
+        fingerprint: Fingerprint,
+    ) -> OwnedClaimBuilder<S, WithFingerprint> {
         OwnedClaimBuilder {
             store: self.store,
             key: self.key,

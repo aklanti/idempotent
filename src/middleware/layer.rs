@@ -44,7 +44,6 @@ use crate::entry::Processing;
 use crate::fencing_token::FencingToken;
 use crate::fingerprint::DefaultFingerprintStrategy;
 use crate::fingerprint::FingerprintStrategy;
-use crate::fingerprint::Operation;
 
 /// A boxed error.
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -70,7 +69,7 @@ struct Settings<S> {
     header: HeaderName,
     processing_ttl: Duration,
     completed_ttl: Duration,
-    strategy: Arc<dyn FingerprintStrategy>,
+    strategy: Arc<dyn FingerprintStrategy + Send + Sync>,
     max_body_size: usize,
     require_key: bool,
     principal: Option<Arc<PrincipalHook>>,
@@ -256,7 +255,10 @@ impl<S, State> IdempotencyLayer<S, State> {
     ///
     /// Every strategy receives the operation, which is the method, the path, and the query,
     /// and the buffered body.
-    pub fn fingerprint_strategy(mut self, strategy: impl FingerprintStrategy) -> Self {
+    pub fn fingerprint_strategy(
+        mut self,
+        strategy: impl FingerprintStrategy + Send + Sync + 'static,
+    ) -> Self {
         self.settings.strategy = Arc::new(strategy);
         self
     }
@@ -482,7 +484,7 @@ where
         .store
         .claim(&key, settings.processing_ttl)
         .keep_alive(settings.keep_alive)
-        .fingerprint_with(&*settings.strategy, Operation::from(&parts), &bytes);
+        .fingerprint_with(&*settings.strategy, &operation(&parts), &bytes);
     let guard = match claim.try_insert().await {
         Ok(ClaimOutcome::Claimed(guard)) => guard,
         Ok(ClaimOutcome::Exists {
@@ -570,6 +572,15 @@ where
         }
     }
     Ok(Response::from_parts(parts, ResBody::from(bytes)))
+}
+
+/// Returns the method, the path, and the query of the request.
+fn operation(parts: &http::request::Parts) -> String {
+    let target = parts
+        .uri
+        .path_and_query()
+        .map_or(parts.uri.path(), http::uri::PathAndQuery::as_str);
+    format!("{} {target}", parts.method)
 }
 
 /// Records the outcome of the request on its span.
@@ -864,6 +875,15 @@ mod tests {
     use http_body_util::Full;
 
     use super::*;
+
+    #[test]
+    fn operation_covers_method_path_and_query() {
+        let request = http::Request::post("/charges?amount=1")
+            .body(())
+            .expect("valid request");
+        let (parts, ()) = request.into_parts();
+        assert_eq!(operation(&parts), "POST /charges?amount=1");
+    }
 
     #[tokio::test]
     async fn buffer_accepts_a_body_at_the_cap_and_rejects_a_larger_one() {
@@ -1241,7 +1261,7 @@ mod service_tests {
         let key = IdempotencyKey::new(KEY).expect("valid key");
         let stored = IdempotencyKey::with_principal("did:web:alice.example", key.as_str())
             .expect("a DID is a principal");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"POST /credentials".into(), b"{}");
+        let fingerprint = DefaultFingerprintStrategy.compute("POST /credentials", b"{}");
         let entry = IdempotencyEntry::new(fingerprint, Duration::from_secs(1));
         assert!(matches!(
             store.try_insert(&stored, entry).await,

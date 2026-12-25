@@ -318,7 +318,7 @@ mod tests {
     fn insert_existing_processing_returns_existing_processing() {
         let mut store = MemoryStoreActor::new();
         let key = IdempotencyKey::new("chimamanda").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"/submit".into(), &[]);
+        let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let entry = IdempotencyEntry::new(fingerprint, TTL);
 
         let first = store.try_insert(key.clone(), entry.clone());
@@ -336,7 +336,7 @@ mod tests {
     fn insert_existing_completed_return_existing_completed() {
         let mut store = MemoryStoreActor::default();
         let key = IdempotencyKey::new("lumumba").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"/submit".into(), &[]);
+        let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let entry = IdempotencyEntry::new(fingerprint, TTL);
         let response = CachedResponse {
             status_code: 200,
@@ -361,10 +361,7 @@ mod tests {
 
         let second = store.try_insert(
             key,
-            IdempotencyEntry::new(
-                DefaultFingerprintStrategy.compute(&"/submit".into(), &[]),
-                TTL,
-            ),
+            IdempotencyEntry::new(DefaultFingerprintStrategy.compute("/submit", &[]), TTL),
         );
         expect_that!(
             second,
@@ -377,7 +374,7 @@ mod tests {
     fn insert_on_expired_key_claims_entry() {
         let mut store = MemoryStoreActor::default();
         let key = IdempotencyKey::new("lumumba").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"/submit".into(), &[]);
+        let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let entry = IdempotencyEntry::new(fingerprint, Duration::ZERO);
 
         let first = store.try_insert(key.clone(), entry);
@@ -404,7 +401,7 @@ mod tests {
     fn complete_with_mismatched_fencing_token_is_noop() {
         let mut store = MemoryStoreActor::default();
         let key = IdempotencyKey::new("lumumba").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"/submit".into(), &[]);
+        let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let entry = IdempotencyEntry::new(fingerprint, TTL);
         let response = CachedResponse {
             status_code: 200,
@@ -437,7 +434,7 @@ mod tests {
     fn remove_allows_reinsert() {
         let mut store = MemoryStoreActor::default();
         let key = IdempotencyKey::new("lumumba").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"/submit".into(), &[]);
+        let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let entry = IdempotencyEntry::new(fingerprint, TTL);
 
         let first = store.try_insert(key.clone(), entry);
@@ -468,7 +465,7 @@ mod tests {
     fn remove_keeps_completed_entry() {
         let mut store = MemoryStoreActor::new();
         let key = IdempotencyKey::new("lumumba").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"/submit".into(), &[]);
+        let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let InsertResult::Claimed { fencing_token } =
             store.try_insert(key.clone(), IdempotencyEntry::new(fingerprint, TTL))
         else {
@@ -497,7 +494,7 @@ mod tests {
     async fn unreceived_claim_frees_key() {
         let store = MemoryStore::builder().try_build().expect("build");
         let key = IdempotencyKey::new("lumumba").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"/submit".into(), &[]);
+        let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let (reply, receiver) = oneshot::channel();
         drop(receiver);
         let command = Command::TryInsert {
@@ -524,7 +521,7 @@ mod tests {
         let mut store = MemoryStoreActor::default();
         let expired = IdempotencyKey::new("lumumba").expect("valid key");
         let live = IdempotencyKey::new("achebe").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"/submit".into(), &[]);
+        let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         store.try_insert(
             expired.clone(),
             IdempotencyEntry::new(fingerprint, Duration::ZERO),
@@ -542,7 +539,7 @@ mod tests {
     fn complete_after_complete_is_rejected() {
         let mut store = MemoryStoreActor::new();
         let key = IdempotencyKey::new("chimamanda").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"/submit".into(), &[]);
+        let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let InsertResult::Claimed { fencing_token } =
             store.try_insert(key.clone(), IdempotencyEntry::new(fingerprint, TTL))
         else {
@@ -571,7 +568,7 @@ mod tests {
     fn foreign_token_after_complete_is_rejected() {
         let mut store = MemoryStoreActor::new();
         let key = IdempotencyKey::new("chimamanda").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute(&"/submit".into(), &[]);
+        let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let InsertResult::Claimed { fencing_token } =
             store.try_insert(key.clone(), IdempotencyEntry::new(fingerprint, TTL))
         else {
@@ -610,14 +607,14 @@ mod tests {
     fn complete_with_foreign_fingerprint_is_rejected() {
         let mut store = MemoryStoreActor::new();
         let key = IdempotencyKey::new("chimamanda").expect("valid key");
-        let claimed = DefaultFingerprintStrategy.compute(&"/submit".into(), b"original");
+        let claimed = DefaultFingerprintStrategy.compute("/submit", b"original");
         let InsertResult::Claimed { fencing_token } =
             store.try_insert(key.clone(), IdempotencyEntry::new(claimed, TTL))
         else {
             panic!("expected a fresh claim");
         };
 
-        let foreign = DefaultFingerprintStrategy.compute(&"/submit".into(), b"different");
+        let foreign = DefaultFingerprintStrategy.compute("/submit", b"different");
         let completed = IdempotencyEntry::new(foreign, TTL).complete(response(b"ok"), TTL);
         let rejected = store.complete(key.clone(), completed, fencing_token);
         expect_that!(
@@ -673,7 +670,7 @@ mod tests {
         expect_that!(store.len().await, ok(eq(&0)));
         expect_that!(store.is_empty().await, ok(eq(&true)));
 
-        let fingerprint = DefaultFingerprintStrategy.compute(&"/submit".into(), &[]);
+        let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let first = IdempotencyKey::new("achebe").expect("valid key");
         let second = IdempotencyKey::new("soyinka").expect("valid key");
         store
