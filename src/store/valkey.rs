@@ -12,6 +12,7 @@
 //! failover never matches one issued after it.
 
 use std::fmt;
+use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -44,7 +45,6 @@ pub use redis;
 
 #[doc(inline)]
 pub use self::error::ValkeyError;
-#[doc(inline)]
 use self::wire::WireEntry;
 
 /// Lua script for atomic key claiming.
@@ -76,7 +76,7 @@ static TOUCH_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The longest TTL sent to the server, thirty years. `PEXPIRE` rejects a count that overflows.
-const MAX_TTL: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+const MAX_TTL: Duration = Duration::from_hours(30 * 365 * 24);
 
 /// The idle time before the first TCP keepalive probe.
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
@@ -89,7 +89,10 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 pub struct ValkeyStore {
     /// Key prefix that isolates this store's keys and its fencing-token counter
     /// from other services on the same server.
-    prefix: String,
+    prefix: Arc<str>,
+
+    /// The key of the fencing-token counter.
+    counter_key: Arc<str>,
 
     /// The store connection manager.
     conn: ConnectionManager,
@@ -102,11 +105,6 @@ impl ValkeyStore {
     /// Returns a prefixed key.
     fn prefixed_key(&self, key: &IdempotencyKey) -> String {
         format!("{}:{key}", self.prefix)
-    }
-
-    /// Returns the fencing token key name.
-    fn counter_key(&self) -> String {
-        format!("{}::idempotent_ft_seq", self.prefix)
     }
 
     /// Runs a command within the response timeout.
@@ -211,7 +209,7 @@ impl IdempotencyStore for ValkeyStore {
             .bounded(
                 CLAIM_SCRIPT
                     .key(prefixed_key)
-                    .key(self.counter_key())
+                    .key(&*self.counter_key)
                     .arg(serialized)
                     .arg(ttl_millis(entry.ttl))
                     .arg(entry.fingerprint.get())
@@ -221,7 +219,7 @@ impl IdempotencyStore for ValkeyStore {
 
         match reply {
             ClaimReply::Created { fencing_token } => Ok(InsertResult::Claimed { fencing_token }),
-            ClaimReply::InProgress { data } | ClaimReply::Complete { data } => {
+            ClaimReply::Exists { data } => {
                 let wire = WireEntry::try_from(data.as_slice())?;
                 let existing = ExistingEntry::try_from(wire)?;
                 Ok(InsertResult::Exists(existing))
@@ -371,7 +369,7 @@ impl fmt::Debug for ValkeyStoreBuilder {
 }
 
 /// The connection source the builder resolves at build time.
-#[allow(
+#[expect(
     clippy::large_enum_variant,
     reason = "the builder is made once and consumed by try_build; its size never matters"
 )]
@@ -466,7 +464,8 @@ impl ValkeyStoreBuilder {
             Err(elapsed) => return Err(ValkeyError::Unavailable(Box::new(elapsed))),
         };
         Ok(ValkeyStore {
-            prefix,
+            counter_key: format!("{prefix}::idempotent_ft_seq").into(),
+            prefix: prefix.into(),
             conn,
             response_timeout,
         })
@@ -581,12 +580,12 @@ mod tests {
             metadata: Metadata::default(),
             body: Bytes::from_static(b"ok"),
         };
-        let first = store.try_insert(&key, entry.clone()).await;
+        let first = store.try_insert(&key, entry).await;
         let InsertResult::Claimed { fencing_token } = first.expect("a result") else {
             panic!("expected a fresh claim");
         };
 
-        let duplicate = store.try_insert(&key, entry.clone()).await;
+        let duplicate = store.try_insert(&key, entry).await;
         let Ok(InsertResult::Exists(ExistingEntry::Processing(existing))) = duplicate else {
             panic!("expected Exists(Processing), got {duplicate:?}")
         };
@@ -664,7 +663,7 @@ mod tests {
             .await
             .expect("to drop the claim");
         redis::cmd("SET")
-            .arg(store.counter_key())
+            .arg(&*store.counter_key)
             .arg(before.sequence - 1)
             .exec_async(&mut conn)
             .await

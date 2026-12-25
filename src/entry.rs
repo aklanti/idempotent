@@ -1,7 +1,6 @@
 //! Idempotency entry types.
 //!
 //! These types are storage-agnostic and hold no timestamp or persistence concerns.
-use std::convert::Infallible;
 use std::fmt;
 use std::time::Duration;
 
@@ -16,8 +15,7 @@ use crate::Metadata;
 use crate::error::BoxError;
 
 /// An idempotency entry, parameterised by [`Processing`] or [`Completed`].
-#[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Copy, Clone)]
 pub struct IdempotencyEntry<State: EntryState> {
     /// Hash of the original request, used to detect key reuse with a different body.
     pub fingerprint: Fingerprint,
@@ -51,7 +49,7 @@ impl IdempotencyEntry<Processing> {
     /// let fingerprint = DefaultFingerprintStrategy.compute("/get", &[2]);
     /// let entry = IdempotencyEntry::new(fingerprint, Duration::from_secs(30));
     /// let response = CachedResponse::new(200, Metadata::default(), vec![].into());
-    /// let _ = entry.complete(response, Duration::from_secs(86_400));
+    /// let _ = entry.complete(response, Duration::from_hours(24));
     /// ```
     #[must_use]
     pub const fn complete(
@@ -138,13 +136,13 @@ pub trait Cacheable: Sized {
 }
 
 impl Cacheable for CachedResponse {
-    type Error = Infallible;
+    type Error = !;
 
-    fn to_response(&self) -> Result<Self, Infallible> {
+    fn to_response(&self) -> Result<Self, !> {
         Ok(self.clone())
     }
 
-    fn from_response(response: Self) -> Result<Self, Infallible> {
+    fn from_response(response: Self) -> Result<Self, !> {
         Ok(response)
     }
 }

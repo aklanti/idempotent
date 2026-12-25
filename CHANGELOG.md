@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Take a hook that returns any `AsRef<str>` in `IdempotencyLayer::principal`, which adds a second type parameter
 - Stop the store for every clone on `MemoryStore::close`, which waited for the last clone to drop, or returned early on a second call
 - Cap `MemoryStore` at 100,000 entries, where it grew without bound; `MemoryStoreBuilder::max_entries` sets the cap, and a new key at the cap is rejected with `MemoryStoreError::Full`
+- Remove the `serde` derives of `IdempotencyEntry`, which no entry could use, and the `From<ReplayOutcome>` impl of `ExecutionOutcome`
 - Replace `IdempotencyLayer::tracker` with `drain`, a future that completes once every request with a key has finished
 - Wrap a service with any request and response body that has `Bytes` data, where both had to implement `From<Bytes>`; the wrapped service receives `Request<IdempotencyBody<_>>` and the layer returns `Response<IdempotencyBody<_>>`
 
@@ -65,6 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implement `FromStr`, `TryFrom<String>`, `AsRef<str>`, `Borrow<str>` and `Ord` for `IdempotencyKey`, and `From<IdempotencyKey>` for `String`
 - Add `Fingerprint::get`, and `with_fingerprint` on both claim builders for a fingerprint computed elsewhere
 - Implement `Debug` for the builders, the guards and the claim outcomes, `Clone`, `PartialEq` and `Eq` for `Error`, `MemoryStoreError`, `ExecutionOutcome` and `CacheOutcome`, and `Hash` for `FencingToken` and `Fingerprint`
+- Implement `Copy` for `IdempotencyEntry<Processing>`
 - Implement `Display`, `Error` and `From<Error>` for `IdempotencyRejection`
 - Extract `Option<IdempotencyKey>` in an axum handler
 - Implement `Extend` and `IntoIterator` for `Metadata`, add `len` and `is_empty`, and take `impl Into<Bytes>` in `append`

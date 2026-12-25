@@ -16,4 +16,4 @@ local run_id = string.sub(string.match(redis.call('INFO', 'server'), 'run_id:(%x
 local ft = redis.call('INCR', KEYS[2])
 redis.call('HSET', KEYS[1], 'status', 'in_progress', 'data', ARGV[1], 'run_id', run_id, 'ft', ft, 'fp', ARGV[3])
 redis.call('PEXPIRE', KEYS[1], ARGV[2])
-return {'created', run_id, tostring(ft), ARGV[1]}  -- proceed with handler
+return {'created', run_id, tostring(ft), ''}  -- proceed with handler

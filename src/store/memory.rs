@@ -72,7 +72,7 @@ impl MemoryStore {
     pub const fn builder() -> MemoryStoreBuilder {
         MemoryStoreBuilder {
             buffer: 64,
-            sweep_interval: Duration::from_secs(60),
+            sweep_interval: Duration::from_mins(1),
             max_entries: 100_000,
             runtime: None,
         }
@@ -265,7 +265,12 @@ impl MemoryStoreBuilder {
         let (tx, rx) = mpsc::channel(self.buffer.min(Semaphore::MAX_PERMITS));
         let (running, stopped) = watch::channel(());
         let sweep_interval = self.sweep_interval.min(MAX_SWEEP_INTERVAL);
-        handle.spawn(MemoryStoreActor::new().run(rx, sweep_interval, self.max_entries, running));
+        handle.spawn(MemoryStoreActor::default().run(
+            rx,
+            sweep_interval,
+            self.max_entries,
+            running,
+        ));
         Ok(MemoryStore { tx, stopped })
     }
 }
@@ -305,12 +310,12 @@ mod tests {
 
     #[gtest]
     fn insert_existing_processing_returns_existing_processing() {
-        let mut store = MemoryStoreActor::new();
+        let mut store = MemoryStoreActor::default();
         let key = IdempotencyKey::try_new("chimamanda").expect("valid key");
         let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let entry = IdempotencyEntry::new(fingerprint, TTL);
 
-        let first = store.try_insert(key.clone(), entry.clone());
+        let first = store.try_insert(key.clone(), entry);
         expect_that!(
             first,
             pat!(InsertResult::Claimed {
@@ -333,7 +338,7 @@ mod tests {
             body: vec![].into(),
         };
 
-        let first = store.try_insert(key.clone(), entry.clone());
+        let first = store.try_insert(key.clone(), entry);
         expect_that!(
             first,
             pat!(InsertResult::Claimed {
@@ -398,7 +403,7 @@ mod tests {
             body: vec![].into(),
         };
 
-        let first = store.try_insert(key.clone(), entry.clone());
+        let first = store.try_insert(key.clone(), entry);
         expect_that!(
             first,
             pat!(InsertResult::Claimed {
@@ -452,7 +457,7 @@ mod tests {
 
     #[gtest]
     fn remove_keeps_completed_entry() {
-        let mut store = MemoryStoreActor::new();
+        let mut store = MemoryStoreActor::default();
         let key = IdempotencyKey::try_new("lumumba").expect("valid key");
         let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let InsertResult::Claimed { fencing_token } =
@@ -526,7 +531,7 @@ mod tests {
 
     #[gtest]
     fn complete_after_complete_is_rejected() {
-        let mut store = MemoryStoreActor::new();
+        let mut store = MemoryStoreActor::default();
         let key = IdempotencyKey::try_new("chimamanda").expect("valid key");
         let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let InsertResult::Claimed { fencing_token } =
@@ -555,7 +560,7 @@ mod tests {
 
     #[gtest]
     fn foreign_token_after_complete_is_rejected() {
-        let mut store = MemoryStoreActor::new();
+        let mut store = MemoryStoreActor::default();
         let key = IdempotencyKey::try_new("chimamanda").expect("valid key");
         let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
         let InsertResult::Claimed { fencing_token } =
@@ -594,7 +599,7 @@ mod tests {
 
     #[gtest]
     fn complete_with_foreign_fingerprint_is_rejected() {
-        let mut store = MemoryStoreActor::new();
+        let mut store = MemoryStoreActor::default();
         let key = IdempotencyKey::try_new("chimamanda").expect("valid key");
         let claimed = DefaultFingerprintStrategy.compute("/submit", b"original");
         let InsertResult::Claimed { fencing_token } =
@@ -676,12 +681,9 @@ mod tests {
         let entry = IdempotencyEntry::new(fingerprint, TTL);
         let first = IdempotencyKey::try_new("achebe").expect("valid key");
         let second = IdempotencyKey::try_new("soyinka").expect("valid key");
-        let _ = store
-            .try_insert(&first, entry.clone())
-            .await
-            .expect("claim");
+        let _ = store.try_insert(&first, entry).await.expect("claim");
 
-        let rejected = store.try_insert(&second, entry.clone()).await;
+        let rejected = store.try_insert(&second, entry).await;
         let retried = store.try_insert(&first, entry).await;
 
         expect_that!(rejected, err(pat!(MemoryStoreError::Full)));

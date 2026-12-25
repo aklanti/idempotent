@@ -130,7 +130,7 @@ impl<'store, S: IdempotencyStore> ClaimBuilder<'store, S, WithFingerprint> {
     pub async fn try_insert(self) -> Result<ClaimOutcome<'store, S>, S::Error> {
         let WithFingerprint(fingerprint) = self.state;
         let entry = IdempotencyEntry::new(fingerprint, self.processing_ttl);
-        let outcome = match self.store.try_insert(self.key, entry.clone()).await? {
+        let outcome = match self.store.try_insert(self.key, entry).await? {
             InsertResult::Claimed { fencing_token } => {
                 let guard =
                     ClaimGuard::new(self.store, self.key, fencing_token, entry, self.keep_alive);
@@ -180,9 +180,7 @@ impl<'store, S: IdempotencyStore> ClaimBuilder<'store, S, WithFingerprint> {
                 let encoded = value
                     .to_response()
                     .map_err(|error| ExecutionError::Encode(error.into()))?;
-                let cached = guard
-                    .complete_or_reclaim(encoded.clone(), completed_ttl)
-                    .await;
+                let cached = guard.cache(&encoded, completed_ttl).await;
                 cached_outcome(cached, value, encoded)
             }
             ClaimOutcome::Exists {
@@ -382,7 +380,7 @@ impl<S: IdempotencyStore> OwnedClaimBuilder<S, WithFingerprint> {
     pub async fn try_insert(self) -> Result<OwnedClaimOutcome<S>, S::Error> {
         let WithFingerprint(fingerprint) = self.state;
         let entry = IdempotencyEntry::new(fingerprint, self.processing_ttl);
-        let outcome = match self.store.try_insert(&self.key, entry.clone()).await? {
+        let outcome = match self.store.try_insert(&self.key, entry).await? {
             InsertResult::Claimed { fencing_token } => OwnedClaimOutcome::Claimed(
                 OwnedClaimGuard::new(self.store, self.key, fencing_token, entry, self.keep_alive),
             ),
@@ -659,16 +657,6 @@ fn replayed<Response: Cacheable, StoreError, SideEffectError>(
         ReplayOutcome::FingerprintMismatch => ExecutionOutcome::FingerprintMismatch,
     };
     Ok(outcome)
-}
-
-impl From<ReplayOutcome> for ExecutionOutcome {
-    fn from(outcome: ReplayOutcome) -> Self {
-        match outcome {
-            ReplayOutcome::Replayed(response) => Self::Replayed(response),
-            ReplayOutcome::InFlight => Self::InFlight,
-            ReplayOutcome::FingerprintMismatch => Self::FingerprintMismatch,
-        }
-    }
 }
 
 #[cfg(all(test, feature = "memory"))]

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -12,25 +13,21 @@ use crate::entry::Processing;
 use crate::fingerprint::Fingerprint;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WireEntry {
+pub struct WireEntry<'a> {
     status: WireStatus,
     fingerprint: Fingerprint,
     ttl: Duration,
-    response: Option<CachedResponse>,
+    response: Option<Cow<'a, CachedResponse>>,
 }
 
-impl WireEntry {
+impl WireEntry<'_> {
     /// Serializes the wire entry with a version byte prefix followed by the payload.
     pub fn to_bytes(&self) -> Result<Vec<u8>, ValkeyError> {
-        let payload = postcard::to_allocvec(self)?;
-        let mut buf = Vec::with_capacity(1 + payload.len());
-        buf.push(WIRE_VERSION);
-        buf.extend_from_slice(&payload);
-        Ok(buf)
+        Ok(postcard::to_extend(self, vec![WIRE_VERSION])?)
     }
 }
 
-impl From<&IdempotencyEntry<Processing>> for WireEntry {
+impl From<&IdempotencyEntry<Processing>> for WireEntry<'_> {
     fn from(entry: &IdempotencyEntry<Processing>) -> Self {
         Self {
             status: WireStatus::Processing,
@@ -41,21 +38,24 @@ impl From<&IdempotencyEntry<Processing>> for WireEntry {
     }
 }
 
-impl From<&IdempotencyEntry<Completed>> for WireEntry {
-    fn from(entry: &IdempotencyEntry<Completed>) -> Self {
+impl<'a> From<&'a IdempotencyEntry<Completed>> for WireEntry<'a> {
+    fn from(entry: &'a IdempotencyEntry<Completed>) -> Self {
         Self {
             status: WireStatus::Complete,
             fingerprint: entry.fingerprint,
-            response: Some(entry.response().clone()),
+            response: Some(Cow::Borrowed(entry.response())),
             ttl: entry.ttl,
         }
     }
 }
 
-/// The current wire version.
-const WIRE_VERSION: u8 = WireVersion::V1 as u8;
+/// The version of the wire format, the first byte of every stored entry.
+///
+/// Bump it when the bytes change. Deploy a decoder that reads both versions first, and drop the
+/// old one once the longest completed TTL has passed.
+const WIRE_VERSION: u8 = 1;
 
-impl TryFrom<&[u8]> for WireEntry {
+impl TryFrom<&[u8]> for WireEntry<'_> {
     type Error = ValkeyError;
 
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
@@ -71,10 +71,10 @@ impl TryFrom<&[u8]> for WireEntry {
     }
 }
 
-impl TryFrom<WireEntry> for ExistingEntry {
+impl TryFrom<WireEntry<'_>> for ExistingEntry {
     type Error = ValkeyError;
 
-    fn try_from(wire: WireEntry) -> Result<Self, ValkeyError> {
+    fn try_from(wire: WireEntry<'_>) -> Result<Self, ValkeyError> {
         match wire.status {
             WireStatus::Processing => {
                 let entry = IdempotencyEntry::new(wire.fingerprint, wire.ttl);
@@ -84,8 +84,8 @@ impl TryFrom<WireEntry> for ExistingEntry {
                 let response = wire.response.ok_or_else(|| {
                     ValkeyError::Decode("completed entry missing response".into())
                 })?;
-                let entry =
-                    IdempotencyEntry::new(wire.fingerprint, wire.ttl).complete(response, wire.ttl);
+                let entry = IdempotencyEntry::new(wire.fingerprint, wire.ttl)
+                    .complete(response.into_owned(), wire.ttl);
                 Ok(ExistingEntry::Completed(entry))
             }
         }
@@ -99,16 +99,6 @@ impl TryFrom<WireEntry> for ExistingEntry {
 enum WireStatus {
     Complete,
     Processing,
-}
-
-/// The schema version of the wire format.
-///
-/// Bump it when the bytes change. Deploy a decoder that reads both versions first, and drop the
-/// old one once the longest completed TTL has passed.
-#[derive(Debug, Copy, Clone)]
-#[repr(u8)]
-enum WireVersion {
-    V1 = 1,
 }
 
 #[cfg(test)]
@@ -125,9 +115,7 @@ mod tests {
         let mut metadata = Metadata::new();
         metadata.append("content-type", Bytes::from_static(b"text/plain"));
         let response = CachedResponse::new(201, metadata, Bytes::from_static(b"issued"));
-        let completed = processing
-            .clone()
-            .complete(response, Duration::from_secs(86_400));
+        let completed = processing.complete(response, Duration::from_hours(24));
 
         let processing = WireEntry::from(&processing).to_bytes().expect("encode");
         let completed = WireEntry::from(&completed).to_bytes().expect("encode");

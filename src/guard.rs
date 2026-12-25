@@ -1,5 +1,4 @@
 //! Borrowed and owned claim guards.
-use std::convert::Infallible;
 use std::fmt;
 use std::time::Duration;
 
@@ -132,6 +131,15 @@ impl<S: IdempotencyStore> ClaimGuard<'_, S> {
         response: CachedResponse,
         completed_ttl: Duration,
     ) -> Result<CacheOutcome, S::Error> {
+        self.cache(&response, completed_ttl).await
+    }
+
+    /// Caches a borrowed response as [`complete_or_reclaim`](Self::complete_or_reclaim) does.
+    pub(crate) async fn cache(
+        &self,
+        response: &CachedResponse,
+        completed_ttl: Duration,
+    ) -> Result<CacheOutcome, S::Error> {
         self.claim().cache(response, completed_ttl).await
     }
 }
@@ -250,7 +258,7 @@ impl<S: IdempotencyStore> OwnedClaimGuard<S> {
         response: CachedResponse,
         completed_ttl: Duration,
     ) -> Result<CacheOutcome, S::Error> {
-        self.claim().cache(response, completed_ttl).await
+        self.claim().cache(&response, completed_ttl).await
     }
 }
 
@@ -297,7 +305,7 @@ impl<S: IdempotencyStore> Claim<'_, S> {
         response: CachedResponse,
         completed_ttl: Duration,
     ) -> Result<FencedOutcome, S::Error> {
-        let entry = self.entry.clone().complete(response, completed_ttl);
+        let entry = self.entry.complete(response, completed_ttl);
         self.store
             .complete(self.key, entry, self.fencing_token)
             .await
@@ -331,7 +339,7 @@ impl<S: IdempotencyStore> Claim<'_, S> {
     /// A completion that fails with a store error is tried once more.
     async fn cache(
         self,
-        response: CachedResponse,
+        response: &CachedResponse,
         completed_ttl: Duration,
     ) -> Result<CacheOutcome, S::Error> {
         let completion = match self.complete(response.clone(), completed_ttl).await {
@@ -360,7 +368,7 @@ impl<S: IdempotencyStore> Claim<'_, S> {
             "the store rejected the completion after the side effect ran, claiming the key again"
         );
 
-        match self.store.try_insert(self.key, self.entry.clone()).await? {
+        match self.store.try_insert(self.key, *self.entry).await? {
             InsertResult::Claimed { fencing_token } => {
                 let claimed = Self {
                     fencing_token,
@@ -398,7 +406,7 @@ async fn renew<F, Fut, E>(
     key: &IdempotencyKey,
     lease: Duration,
     ceiling: Duration,
-) -> Infallible
+) -> !
 where
     F: FnMut(Duration) -> Fut,
     Fut: Future<Output = Result<FencedOutcome, E>>,

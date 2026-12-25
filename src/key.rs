@@ -4,6 +4,8 @@ use std::borrow::Borrow;
 use std::fmt;
 use std::str::FromStr;
 
+#[cfg(feature = "aws-lc-rs")]
+use aws_lc_rs::digest;
 #[cfg(feature = "tracing")]
 use xxhash_rust::xxh3;
 
@@ -202,16 +204,12 @@ impl IdempotencyKey {
 /// Returns the first 128 bits of the principal's SHA-256 digest.
 #[cfg(feature = "aws-lc-rs")]
 fn principal_hash(principal: &str) -> u128 {
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, principal.as_bytes());
-    leading_bits(digest.as_ref())
-}
-
-/// Returns the first 16 bytes of a digest as a big-endian number.
-#[cfg(feature = "aws-lc-rs")]
-fn leading_bits(digest: &[u8]) -> u128 {
-    digest[..16]
-        .iter()
-        .fold(0, |bits, &byte| (bits << 8) | u128::from(byte))
+    let digest = digest::digest(&digest::SHA256, principal.as_bytes());
+    let head = digest
+        .as_ref()
+        .first_chunk()
+        .expect("a SHA-256 digest has 32 bytes");
+    u128::from_be_bytes(*head)
 }
 
 /// Reads the key from a header.

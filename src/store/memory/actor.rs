@@ -24,10 +24,6 @@ pub struct MemoryStoreActor {
 }
 
 impl MemoryStoreActor {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Runs commands until the store is closed or its last handle drops.
     ///
     /// The watch sender drops when the task ends, which tells every waiting `close`.

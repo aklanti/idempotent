@@ -1,6 +1,5 @@
 //! The HTTP idempotency middleware.
 
-use std::convert::Infallible;
 use std::fmt;
 use std::iter;
 use std::marker::PhantomData;
@@ -489,7 +488,7 @@ async fn handle<S, Inner, ReqBody, ResBody>(
     body: ReqBody,
     key: IdempotencyKey,
     _permit: OwnedSemaphorePermit,
-    mut gone: oneshot::Sender<Infallible>,
+    mut gone: oneshot::Sender<!>,
 ) -> Result<Response<IdempotencyBody<ResBody>>, Inner::Error>
 where
     S: IdempotencyStore,
@@ -736,7 +735,7 @@ pin_project_lite::pin_project! {
     enum Kind<F, B, E> {
         Detached {
             task: JoinHandle<Result<Response<IdempotencyBody<B>>, E>>,
-            _waiting: oneshot::Receiver<Infallible>,
+            _waiting: oneshot::Receiver<!>,
         },
         Passthrough { #[pin] future: F },
         Rejected { response: Option<Response<IdempotencyBody<B>>> },
@@ -767,7 +766,7 @@ impl<F, B, E> ResponseFuture<F, B, E> {
 
     const fn detached(
         task: JoinHandle<Result<Response<IdempotencyBody<B>>, E>>,
-        waiting: oneshot::Receiver<Infallible>,
+        waiting: oneshot::Receiver<!>,
     ) -> Self {
         Self {
             kind: Kind::Detached {

@@ -7,8 +7,7 @@ use crate::fencing_token::FencingToken;
 /// A decoded reply from `claim.lua`
 pub enum ClaimReply {
     Created { fencing_token: FencingToken },
-    InProgress { data: Vec<u8> },
-    Complete { data: Vec<u8> },
+    Exists { data: Vec<u8> },
 }
 
 impl FromRedisValue for ClaimReply {
@@ -29,8 +28,7 @@ impl FromRedisValue for ClaimReply {
                 }
             }
 
-            "in_progress" => Self::InProgress { data },
-            "complete" => Self::Complete { data },
+            "in_progress" | "complete" => Self::Exists { data },
             _ => {
                 return Err(ParsingError::from("unknown claim status"));
             }

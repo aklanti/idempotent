@@ -57,7 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let outcome = store
         .claim(&key, Duration::from_secs(30))
         .fingerprint("POST /credentials/issue", request)
-        .execute_or_replay(Duration::from_secs(24 * 60 * 60), |_token| issue_credential())
+        .execute_or_replay(Duration::from_hours(24), |_token| issue_credential())
         .await?;
 
     match outcome {
@@ -107,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .claim(&key, Duration::from_secs(30))
         .fingerprint("POST /credentials/issue", b"{}")
         .json()
-        .execute_or_replay(Duration::from_secs(24 * 60 * 60), |_token| sign())
+        .execute_or_replay(Duration::from_hours(24), |_token| sign())
         .await?;
 
     match outcome {
@@ -281,7 +281,7 @@ The layer does not wrap a service until you say where principals come from. `pri
 - **memory:** the in-memory store, for development or a single process, capped at 100,000 entries unless `max_entries` says otherwise
 - **valkey:** the Valkey/Redis store, using Lua scripts for atomic operations
 - **tracing:** instruments store operations with [`tracing`][url-tracing] spans and events
-- **serde:** derives [`Serialize`][url-serde-serialize] and [`Deserialize`][url-serde-deserialize] on `IdempotencyEntry`, `CachedResponse`, `Metadata`, `Fingerprint`, and `FencingToken`
+- **serde:** derives [`Serialize`][url-serde-serialize] and [`Deserialize`][url-serde-deserialize] on `CachedResponse`, `Metadata`, `Fingerprint`, and `FencingToken`
 - **uuid:** `IdempotencyKey::from_uuid`, on by default
 - **aws-lc-rs:** hashes a principal with AWS-LC's SHA-256 for `IdempotencyKey::with_principal` and `IdempotencyLayer::principal`, on by default
 
