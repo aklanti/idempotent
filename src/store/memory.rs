@@ -298,9 +298,11 @@ mod tests {
     use googletest::matchers::anything;
     use googletest::matchers::eq;
     use googletest::matchers::err;
+    use googletest::matchers::is_false;
     use googletest::matchers::is_true;
     use googletest::matchers::ok;
     use googletest::matchers::pat;
+    use tokio::time;
 
     use super::*;
     use crate::Metadata;
@@ -393,8 +395,6 @@ mod tests {
                 fencing_token: anything()
             })
         );
-
-        std::thread::sleep(Duration::from_millis(1));
 
         let entry = IdempotencyEntry::new(fingerprint, Duration::ZERO);
         let second = store.try_insert(key, entry);
@@ -537,11 +537,10 @@ mod tests {
         );
         let _ = store.try_insert(live.clone(), IdempotencyEntry::new(fingerprint, TTL));
 
-        std::thread::sleep(Duration::from_millis(1));
         store.sweep();
 
-        expect_that!(store.contains(&expired), eq(false));
-        expect_that!(store.contains(&live), eq(true));
+        expect_that!(store.contains(&expired), is_false());
+        expect_that!(store.contains(&live), is_true());
     }
 
     #[gtest]
@@ -664,11 +663,11 @@ mod tests {
             .runtime(runtime.handle().clone())
             .try_build()
             .expect("build");
-        expect_that!(store.is_healthy(), eq(true));
+        expect_that!(store.is_healthy(), is_true());
 
         // The task goes down with its runtime, so the command channel closes.
         runtime.shutdown_background();
-        expect_that!(store.is_healthy(), eq(false));
+        expect_that!(store.is_healthy(), is_false());
         expect_that!(store.len().await, err(pat!(MemoryStoreError::TaskStopped)));
     }
 
@@ -678,7 +677,7 @@ mod tests {
         let store = MemoryStore::builder().try_build().expect("build");
         let clone = store.clone();
 
-        tokio::time::timeout(Duration::from_secs(5), store.close())
+        time::timeout(Duration::from_secs(5), store.close())
             .await
             .expect("the store stops");
 

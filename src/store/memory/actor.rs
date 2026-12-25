@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::sync::watch;
+use tokio::time;
 use tokio::time::Instant;
+use tokio::time::MissedTickBehavior;
 
 use super::InsertResult;
 use super::MemoryStoreError;
@@ -34,13 +36,37 @@ impl MemoryStoreActor {
         max_entries: usize,
         _running: watch::Sender<()>,
     ) {
-        let mut interval = tokio::time::interval(sweep_interval);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut interval = time::interval(sweep_interval);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 cmd = rx.recv() => {
                     let Some(cmd) = cmd else { break };
                     match cmd {
+                        Command::Close => rx.close(),
+                        Command::Complete {
+                            key, entry, fencing_token,
+                            reply,
+                        } => {
+                            let result = self.complete(key, entry, fencing_token);
+                            let _ = reply.send(result);
+
+                        },
+                        Command::Len{reply} => {
+                            let _ = reply.send(self.entries.len());
+                        }
+                        Command::Purge{key, reply} => {
+                            self.purge(&key);
+                            let _ = reply.send(());
+                        },
+                        Command::Remove {key, reply, fencing_token} => {
+                            let result = self.remove(&key, fencing_token);
+                            let _ = reply.send(result);
+                        },
+                        Command::Touch {key, fencing_token, ttl, reply} => {
+                            let result = self.touch(&key, fencing_token, ttl);
+                            let _ = reply.send(result);
+                        },
                         Command::TryInsert {
                          key, entry, reply,
                         } => {
@@ -55,30 +81,6 @@ impl MemoryStoreActor {
                                 let _ = self.remove(&key, fencing_token);
                             }
                         },
-                        Command::Complete {
-                            key, entry, fencing_token,
-                            reply,
-                        } => {
-                            let result = self.complete(key, entry, fencing_token);
-                            let _ = reply.send(result);
-
-                        },
-                        Command::Remove {key, reply, fencing_token} => {
-                            let result = self.remove(&key, fencing_token);
-                            let _ = reply.send(result);
-                        },
-                        Command::Touch {key, fencing_token, ttl, reply} => {
-                            let result = self.touch(&key, fencing_token, ttl);
-                            let _ = reply.send(result);
-                        },
-                        Command::Purge{key, reply} => {
-                            self.purge(&key);
-                            let _ = reply.send(());
-                        },
-                        Command::Len{reply} => {
-                            let _ = reply.send(self.entries.len());
-                        }
-                        Command::Close => rx.close(),
                   }
               },
                _ = interval.tick() => self.sweep()

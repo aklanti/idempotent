@@ -25,6 +25,7 @@ use redis::aio::ConnectionManager;
 use redis::aio::ConnectionManagerConfig;
 use redis::io::tcp::TcpSettings;
 use redis::io::tcp::socket2::TcpKeepalive;
+use tokio::time;
 
 use self::claim::ClaimReply;
 use crate::FencedOutcome;
@@ -113,7 +114,7 @@ impl ValkeyStore {
         &self,
         command: impl Future<Output = RedisResult<T>>,
     ) -> Result<T, ValkeyError> {
-        match tokio::time::timeout(self.response_timeout, command).await {
+        match time::timeout(self.response_timeout, command).await {
             Ok(result) => Ok(result?),
             Err(elapsed) => Err(ValkeyError::Unavailable(Box::new(elapsed))),
         }
@@ -382,9 +383,9 @@ impl fmt::Debug for ValkeyStoreBuilder {
     reason = "the builder is made once and consumed by try_build; its size never matters"
 )]
 enum Source {
-    Url(String),
     Client(Client),
     Manager(ConnectionManager),
+    Url(String),
 }
 
 impl Source {
@@ -399,6 +400,8 @@ impl Source {
         response_timeout: Duration,
     ) -> Result<ConnectionManager, ValkeyError> {
         let client = match self {
+            Self::Client(client) => client,
+            Self::Manager(conn) => return Ok(conn),
             Self::Url(url) => {
                 let keepalive = TcpKeepalive::new()
                     .with_time(KEEPALIVE_IDLE)
@@ -414,8 +417,6 @@ impl Source {
                 Client::open(connection)
                     .map_err(|error| ValkeyError::InvalidUrl(Box::new(error)))?
             }
-            Self::Client(client) => client,
-            Self::Manager(conn) => return Ok(conn),
         };
         Ok(client.get_connection_manager_with_config(config).await?)
     }
@@ -467,7 +468,7 @@ impl ValkeyStoreBuilder {
             .set_connection_timeout(Some(connection_timeout))
             .set_response_timeout(Some(response_timeout));
         let connect = source.connect(config, response_timeout);
-        let conn = match tokio::time::timeout(connection_timeout, connect).await {
+        let conn = match time::timeout(connection_timeout, connect).await {
             Ok(connected) => connected?,
             Err(elapsed) => return Err(ValkeyError::Unavailable(Box::new(elapsed))),
         };
@@ -533,10 +534,10 @@ mod tests {
                 {
                     return store;
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                time::sleep(Duration::from_millis(100)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(30), attempts)
+        time::timeout(Duration::from_secs(30), attempts)
             .await
             .expect("Valkey did not become reachable within thirty seconds")
     }

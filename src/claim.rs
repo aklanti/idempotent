@@ -569,12 +569,12 @@ pub enum ExecutionOutcome<Response = CachedResponse> {
         /// The outcome a retry gets, when another attempt owns the key.
         replay: Option<ReplayOutcome>,
     },
-    /// The cached response was replayed.
-    Replayed(Response),
-    /// Another request with the key is still in flight.
-    InFlight,
     /// A different request reused the key.
     FingerprintMismatch,
+    /// Another request with the key is still in flight.
+    InFlight,
+    /// The cached response was replayed.
+    Replayed(Response),
 }
 
 impl<Response> ExecutionOutcome<Response> {
@@ -582,7 +582,6 @@ impl<Response> ExecutionOutcome<Response> {
     pub fn map<T>(self, f: impl FnOnce(Response) -> T) -> ExecutionOutcome<T> {
         match self {
             Self::Executed(response) => ExecutionOutcome::Executed(f(response)),
-            Self::Replayed(response) => ExecutionOutcome::Replayed(f(response)),
             Self::Fenced {
                 rejection,
                 response,
@@ -592,8 +591,9 @@ impl<Response> ExecutionOutcome<Response> {
                 response: f(response),
                 replay,
             },
-            Self::InFlight => ExecutionOutcome::InFlight,
             Self::FingerprintMismatch => ExecutionOutcome::FingerprintMismatch,
+            Self::InFlight => ExecutionOutcome::InFlight,
+            Self::Replayed(response) => ExecutionOutcome::Replayed(f(response)),
         }
     }
 }
@@ -649,31 +649,24 @@ fn replayed<Response: Cacheable, StoreError, SideEffectError>(
     replay: ReplayOutcome,
 ) -> Result<ExecutionOutcome<Response>, ExecutionError<StoreError, SideEffectError>> {
     let outcome = match replay {
+        ReplayOutcome::FingerprintMismatch => ExecutionOutcome::FingerprintMismatch,
+        ReplayOutcome::InFlight => ExecutionOutcome::InFlight,
         ReplayOutcome::Replayed(cached) => ExecutionOutcome::Replayed(
             Response::from_response(cached)
                 .map_err(|error| ExecutionError::Decode(error.into()))?,
         ),
-        ReplayOutcome::InFlight => ExecutionOutcome::InFlight,
-        ReplayOutcome::FingerprintMismatch => ExecutionOutcome::FingerprintMismatch,
     };
     Ok(outcome)
 }
 
 #[cfg(all(test, feature = "memory"))]
 mod tests {
-    use std::time::Duration;
+    use tokio::task;
+    use tokio::time;
 
-    use super::ClaimOutcome;
-    use super::ExecutionError;
-    use super::ExecutionOutcome;
-    use crate::CachedResponse;
-    use crate::ClaimGuard;
+    use super::*;
     use crate::FencedOutcome;
-    use crate::IdempotencyKey;
-    use crate::IdempotencyStore;
     use crate::Metadata;
-    use crate::ReplayOutcome;
-    use crate::fencing_token::Rejection;
     use crate::store::memory::MemoryStore;
 
     const OPERATION: &str = "POST /charges";
@@ -848,7 +841,7 @@ mod tests {
             panic!("expected a fresh claim");
         };
 
-        guard.run(tokio::time::sleep(Duration::from_secs(5))).await;
+        guard.run(time::sleep(Duration::from_secs(5))).await;
 
         let cached = guard
             .complete(created(b"slow"), COMPLETED_TTL)
@@ -967,14 +960,14 @@ mod tests {
             .claim_owned(key.clone(), PROCESSING_TTL)
             .fingerprint(OPERATION, b"{}")
             .execute_or_replay(COMPLETED_TTL, |_token| async move {
-                tokio::time::sleep(PROCESSING_TTL).await;
+                time::sleep(PROCESSING_TTL).await;
                 ran(b"cancelled")
             });
-        tokio::time::timeout(Duration::from_secs(1), execution)
+        time::timeout(Duration::from_secs(1), execution)
             .await
             .expect_err("the side effect outlasts the timeout");
         // Lets any spawned task run before the key is read.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        time::sleep(Duration::from_secs(1)).await;
 
         let held = store
             .claim(&key, PROCESSING_TTL)
@@ -1027,7 +1020,7 @@ mod tests {
                 async move {
                     runtime.shutdown_background();
                     while store.is_healthy() {
-                        tokio::task::yield_now().await;
+                        task::yield_now().await;
                     }
                     ran(b"lost")
                 }
@@ -1050,7 +1043,7 @@ mod tests {
             .keep_alive(Duration::from_secs(60))
             .fingerprint(OPERATION, b"{}")
             .execute_or_replay(COMPLETED_TTL, |_token| async move {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                time::sleep(Duration::from_secs(5)).await;
                 ran(b"slow")
             })
             .await
@@ -1091,14 +1084,14 @@ mod tests {
                 };
                 async move {
                     // The renewal holds the key past its one second lease, until the ceiling.
-                    tokio::time::sleep(Duration::from_millis(1_200)).await;
+                    time::sleep(Duration::from_millis(1_200)).await;
                     assert!(matches!(
                         claim().await.expect("claim"),
                         ClaimOutcome::Exists { .. }
                     ));
 
                     // Past the ceiling the lease lapses, so the next attempt takes the key.
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    time::sleep(Duration::from_secs(5)).await;
                     let ClaimOutcome::Claimed(guard) = claim().await.expect("claim") else {
                         return Err(Failed("expected the lapsed key to be free"));
                     };
@@ -1126,19 +1119,12 @@ mod tests {
 mod json_tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
 
     use serde::Deserialize;
-    use serde::Serialize;
+    use tokio::time;
 
-    use super::ClaimOutcome;
-    use super::ExecutionError;
-    use super::ExecutionOutcome;
-    use crate::CachedResponse;
-    use crate::IdempotencyKey;
-    use crate::IdempotencyStore;
+    use super::*;
     use crate::Metadata;
-    use crate::fencing_token::Rejection;
     use crate::store::memory::MemoryStore;
 
     const OPERATION: &str = "POST /credentials/issue";
@@ -1415,7 +1401,7 @@ mod json_tests {
             .json()
             .execute_or_replay(COMPLETED_TTL, |_token| async {
                 runs.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                time::sleep(Duration::from_secs(5)).await;
                 signed(issued())
             })
             .await

@@ -76,10 +76,6 @@ impl TryFrom<WireEntry<'_>> for ExistingEntry {
 
     fn try_from(wire: WireEntry<'_>) -> Result<Self, ValkeyError> {
         match wire.status {
-            WireStatus::Processing => {
-                let entry = IdempotencyEntry::new(wire.fingerprint, wire.ttl);
-                Ok(ExistingEntry::Processing(entry))
-            }
             WireStatus::Complete => {
                 let response = wire.response.ok_or_else(|| {
                     ValkeyError::Decode("completed entry missing response".into())
@@ -87,6 +83,10 @@ impl TryFrom<WireEntry<'_>> for ExistingEntry {
                 let entry = IdempotencyEntry::new(wire.fingerprint, wire.ttl)
                     .complete(response.into_owned(), wire.ttl);
                 Ok(ExistingEntry::Completed(entry))
+            }
+            WireStatus::Processing => {
+                let entry = IdempotencyEntry::new(wire.fingerprint, wire.ttl);
+                Ok(ExistingEntry::Processing(entry))
             }
         }
     }

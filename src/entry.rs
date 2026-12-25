@@ -176,22 +176,22 @@ pub struct Processing;
 /// An entry that already exists in the store.
 #[derive(Debug, Clone)]
 pub enum ExistingEntry {
-    /// The request is still in flight.
-    Processing(IdempotencyEntry<Processing>),
     /// The request has completed and the response is cached.
     Completed(IdempotencyEntry<Completed>),
+    /// The request is still in flight.
+    Processing(IdempotencyEntry<Processing>),
 }
 
 /// A response to a retry from the entry with the key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use = "the outcome is the response a retry gets"]
 pub enum ReplayOutcome {
-    /// The cached response of the same request.
-    Replayed(CachedResponse),
-    /// The same request is still being processed.
-    InFlight,
     /// A different request already used the key.
     FingerprintMismatch,
+    /// The same request is still being processed.
+    InFlight,
+    /// The cached response of the same request.
+    Replayed(CachedResponse),
 }
 
 impl ExistingEntry {

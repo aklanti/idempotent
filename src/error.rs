@@ -19,6 +19,14 @@ pub enum Error {
     #[error("scope segment cannot be empty")]
     EmptyScope,
 
+    /// The key is not visible ASCII, or contains a reserved separator.
+    #[error("idempotency key must be visible ASCII without a reserved separator (':' or '/')")]
+    InvalidKey,
+
+    /// A scope segment is not visible ASCII, or contains a reserved separator.
+    #[error("scope segment must be visible ASCII without a reserved separator (':' or '/')")]
+    InvalidScope,
+
     /// The key is longer than its maximum, which is lower for a key bound to a principal.
     #[error("idempotency key exceeds {max} bytes (got {len})")]
     KeyTooLong {
@@ -27,12 +35,4 @@ pub enum Error {
         /// The longest key accepted, in bytes.
         max: usize,
     },
-
-    /// The key is not visible ASCII, or contains a reserved separator.
-    #[error("idempotency key must be visible ASCII without a reserved separator (':' or '/')")]
-    InvalidKey,
-
-    /// A scope segment is not visible ASCII, or contains a reserved separator.
-    #[error("scope segment must be visible ASCII without a reserved separator (':' or '/')")]
-    InvalidScope,
 }

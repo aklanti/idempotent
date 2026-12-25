@@ -1,6 +1,9 @@
 //! Borrowed and owned claim guards.
 use std::fmt;
+use std::future;
 use std::time::Duration;
+
+use tokio::time;
 
 use crate::CachedResponse;
 use crate::FencedOutcome;
@@ -420,8 +423,8 @@ where
         let renewals = async {
             let mut delay = interval;
             loop {
-                tokio::time::sleep(delay).await;
-                delay = match tokio::time::timeout(retry, touch(lease)).await {
+                time::sleep(delay).await;
+                delay = match time::timeout(retry, touch(lease)).await {
                     Ok(Ok(FencedOutcome::Applied)) => interval,
                     Ok(Ok(FencedOutcome::Rejected(_lost))) => {
                         #[cfg(feature = "tracing")]
@@ -452,24 +455,19 @@ where
                 };
             }
         };
-        if tokio::time::timeout(ceiling, renewals).await.is_err() {
+        if time::timeout(ceiling, renewals).await.is_err() {
             #[cfg(feature = "tracing")]
             tracing::warn!(key = %key.digest(), "keep-alive ceiling reached, the lease will lapse");
         }
     }
-    std::future::pending().await
+    future::pending().await
 }
 
 #[cfg(all(test, feature = "memory"))]
 mod tests {
-    use std::time::Duration;
-
     use tokio::time::Instant;
 
-    use super::renew;
-    use crate::FencedOutcome;
-    use crate::IdempotencyKey;
-    use crate::IdempotencyStore;
+    use super::*;
     use crate::claim::OwnedClaimOutcome;
     use crate::store::memory::MemoryStore;
 
@@ -519,7 +517,7 @@ mod tests {
             TTL,
             TTL,
         );
-        tokio::time::timeout(TTL, renewal)
+        time::timeout(TTL, renewal)
             .await
             .expect_err("a renewal never returns");
 

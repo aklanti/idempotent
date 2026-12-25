@@ -11,14 +11,10 @@ use crate::entry::Processing;
 use crate::fencing_token::FencedOutcome;
 use crate::fencing_token::FencingToken;
 
-/// The command to execute on the store.background store task.
+/// A command for the store's background task.
 pub enum Command {
-    /// A request to claim a key.
-    TryInsert {
-        key: IdempotencyKey,
-        entry: IdempotencyEntry<Processing>,
-        reply: oneshot::Sender<Result<InsertResult, MemoryStoreError>>,
-    },
+    /// A request to stop once the queued commands have run.
+    Close,
 
     Complete {
         key: IdempotencyKey,
@@ -26,6 +22,15 @@ pub enum Command {
         /// A fencing token from the claimed result.
         fencing_token: FencingToken,
         reply: oneshot::Sender<FencedOutcome>,
+    },
+
+    Len {
+        reply: oneshot::Sender<usize>,
+    },
+
+    Purge {
+        key: IdempotencyKey,
+        reply: oneshot::Sender<()>,
     },
 
     Remove {
@@ -41,15 +46,10 @@ pub enum Command {
         reply: oneshot::Sender<FencedOutcome>,
     },
 
-    Purge {
+    /// A request to claim a key.
+    TryInsert {
         key: IdempotencyKey,
-        reply: oneshot::Sender<()>,
+        entry: IdempotencyEntry<Processing>,
+        reply: oneshot::Sender<Result<InsertResult, MemoryStoreError>>,
     },
-
-    Len {
-        reply: oneshot::Sender<usize>,
-    },
-
-    /// A request to stop once the queued commands have run.
-    Close,
 }

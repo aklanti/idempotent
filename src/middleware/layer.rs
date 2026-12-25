@@ -693,14 +693,14 @@ const fn store_failed<E>(_operation: &'static str, _error: &TimeoutStoreError<E>
 /// Builds the reply for an existing key, a replay of its cached response or a rejection.
 fn replay_or_reject<B: From<Bytes>>(reply: ReplayOutcome) -> Response<B> {
     match reply {
+        ReplayOutcome::FingerprintMismatch => reject(IdempotencyRejection::FingerprintMismatch),
+        ReplayOutcome::InFlight => reject(IdempotencyRejection::InFlight),
         ReplayOutcome::Replayed(cached) => {
             outcome("replayed");
             #[cfg(feature = "tracing")]
             tracing::info!("replaying the cached response");
             replay(cached)
         }
-        ReplayOutcome::InFlight => reject(IdempotencyRejection::InFlight),
-        ReplayOutcome::FingerprintMismatch => reject(IdempotencyRejection::FingerprintMismatch),
     }
 }
 
@@ -975,6 +975,7 @@ mod tests {
 #[cfg(all(test, feature = "memory"))]
 mod service_tests {
     use std::convert::Infallible;
+    use std::future;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
@@ -984,6 +985,7 @@ mod service_tests {
     use http_body::SizeHint;
     use http_body_util::Full;
     use tokio::sync::Notify;
+    use tokio::task;
     use tower::ServiceExt;
 
     use super::*;
@@ -994,8 +996,8 @@ mod service_tests {
 
     /// A body that is whole, fails on the first read, or never arrives.
     enum TestBody {
-        Full(Full<Bytes>),
         Failing,
+        Full(Full<Bytes>),
         Stalled,
     }
 
@@ -1146,7 +1148,7 @@ mod service_tests {
             entry: IdempotencyEntry<Processing>,
         ) -> Result<InsertResult, Self::Error> {
             if self.hang_claims.load(Ordering::SeqCst) {
-                std::future::pending::<()>().await;
+                future::pending::<()>().await;
             }
             self.inner.try_insert(key, entry).await
         }
@@ -1621,7 +1623,7 @@ mod service_tests {
                 break response;
             }
             assert_eq!(response.status(), StatusCode::CONFLICT);
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         };
         assert_eq!(&body(replay).await[..], b"done");
         assert_eq!(handler.runs(), 1);
@@ -1630,7 +1632,7 @@ mod service_tests {
     #[tokio::test(start_paused = true)]
     async fn slow_handler_keeps_claim_through_renewal() {
         let handler = Handler::new(|_| async {
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            time::sleep(Duration::from_secs(3)).await;
             text(StatusCode::CREATED, "issued")
         });
         let service = IdempotencyLayer::new(store())
@@ -1649,7 +1651,7 @@ mod service_tests {
     #[tokio::test(start_paused = true)]
     async fn handler_past_the_ceiling_caches_with_a_new_claim() {
         let handler = Handler::new(|_| async {
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            time::sleep(Duration::from_secs(10)).await;
             text(StatusCode::CREATED, "issued")
         });
         let service = IdempotencyLayer::new(store())
@@ -1688,7 +1690,7 @@ mod service_tests {
         let first = tokio::spawn(slow_service.oneshot(post(Some(KEY), "{}")));
         started.notified().await;
         // The slow handler's lease lapses, and the next request takes the key and completes it.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        time::sleep(Duration::from_secs(2)).await;
         let Ok(second) = quick_service.oneshot(post(Some(KEY), "{}")).await;
         release.notify_one();
         let Ok(first) = first.await.expect("first request");
@@ -1848,9 +1850,9 @@ mod service_tests {
         assert_eq!(layer.in_flight(), 1);
         drop(response);
 
-        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        let ended = time::timeout(Duration::from_secs(5), async {
             while layer.in_flight() != 0 {
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
         });
         ended.await.expect("the upload task ends");
@@ -1867,7 +1869,7 @@ mod service_tests {
         started.notified().await;
         client.abort();
         let drained = tokio::spawn(layer.drain());
-        tokio::task::yield_now().await;
+        task::yield_now().await;
 
         assert_eq!(layer.in_flight(), 1);
         assert!(!drained.is_finished());

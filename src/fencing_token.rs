@@ -34,13 +34,13 @@ pub enum Rejection {
     AlreadyCompleted,
     /// The supplied and expected fencing tokens do not match.
     FencingMismatch,
-    /// The key has no entry. It expired or was removed.
-    KeyExpired,
     /// The completing request's fingerprint does not match the claimed request.
     ///
     /// Only a direct call to [`IdempotencyStore::complete`](crate::IdempotencyStore::complete) can
     /// produce it; the claim guards build the completed entry from the claim's own fingerprint.
     FingerprintMismatch,
+    /// The key has no entry. It expired or was removed.
+    KeyExpired,
 }
 
 impl From<Rejection> for FencedOutcome {
