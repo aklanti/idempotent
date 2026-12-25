@@ -212,7 +212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A credential issued twice is two valid credentials in circulation, and a card charged twice is two charges. Complete the claim only when the side effect fully succeeded. If it fails part way, return an error from the side effect so the claim is left to expire, and reconcile before it does. The library cannot know what the side effect did.
 
-If the process dies after the side effect ran but before the completion was stored, the retry runs the side effect again. At-most-once is guaranteed only when the side effect and its completion share a failure domain, such as a database transaction that writes both, or when the side effect is itself idempotent.
+If the process dies after the side effect ran but before the completion was stored, the retry runs the side effect again. A completion that fails with a store error is tried once more, and when that fails too the claim is left to expire with the same result. At-most-once is guaranteed only when the side effect and its completion share a failure domain, such as a database transaction that writes both, or when the side effect is itself idempotent.
 
 ### Running on Valkey
 

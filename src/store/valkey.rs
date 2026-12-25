@@ -708,7 +708,7 @@ mod tests {
         let rejected = store.complete(&key, second, fencing_token).await;
         expect_that!(
             rejected,
-            ok(eq(&FencedOutcome::Rejected(Rejection::KeyExpired)))
+            ok(eq(&FencedOutcome::Rejected(Rejection::AlreadyCompleted)))
         );
 
         let replay = store
@@ -814,7 +814,40 @@ mod tests {
         let rejected = store.touch(&key, fencing_token, TTL).await;
         expect_that!(
             rejected,
-            ok(eq(&FencedOutcome::Rejected(Rejection::KeyExpired)))
+            ok(eq(&FencedOutcome::Rejected(Rejection::AlreadyCompleted)))
+        );
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn remove_keeps_completed_entry() {
+        let (store, _container) = new_store().await;
+        let key = IdempotencyKey::new("sankara").expect("valid key");
+        let fingerprint = DefaultFingerprintStrategy.compute(&"/list".into(), &[]);
+        let Ok(InsertResult::Claimed { fencing_token }) = store
+            .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
+            .await
+        else {
+            panic!("expected a fresh claim");
+        };
+        let completed = IdempotencyEntry::new(fingerprint, TTL).complete(response(b"kept"), TTL);
+        let applied = store.complete(&key, completed, fencing_token).await;
+        expect_that!(applied, ok(eq(&FencedOutcome::Applied)));
+
+        let removed = store.remove(&key, fencing_token).await;
+
+        expect_that!(
+            removed,
+            ok(eq(&FencedOutcome::Rejected(Rejection::AlreadyCompleted)))
+        );
+        let replay = store
+            .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
+            .await;
+        expect_that!(
+            replay,
+            ok(pat!(InsertResult::Exists(pat!(ExistingEntry::Completed(
+                anything()
+            )))))
         );
     }
 

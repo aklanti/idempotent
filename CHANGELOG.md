@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Replace `OwnedClaimGuard::leave` with `release` on both guards, which frees the key; dropping a guard now does what `leave` did
 - Replace `ValkeyError::Connection` with `Command`, for a command the server rejects, and `Unavailable`, for a server that cannot be reached or does not reply in time
 - Remove the `ToRedisArgs` impl of `Fingerprint`
+- Add `Rejection::AlreadyCompleted`, which `complete` and `touch` report for a claim that already completed, where they reported `KeyExpired`
+- Keep a completed entry on `remove`, which reports `AlreadyCompleted`; `purge` deletes one
 
 ### Fixes
 
@@ -21,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Connect to a `rediss://` URL with aws-lc-rs, where the build panicked unless the program selected a rustls provider
 - Bound every Valkey command and the build of the store, a wait for a reconnect included, and set TCP keepalive on a connection made from a URL
 - Cap a TTL at thirty years, where a larger one left a claim without an expiry
+- Try a completion once more after a store error, where one failed write left the response uncached and the retry after the lease ran the side effect again
+- Free a claim in the memory store when nobody received its token
 
 ### Features
 

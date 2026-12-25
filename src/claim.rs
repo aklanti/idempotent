@@ -99,6 +99,9 @@ impl<'store, S: IdempotencyStore, State> ClaimBuilder<'store, S, State> {
 impl<'store, S: IdempotencyStore> ClaimBuilder<'store, S, WithFingerprint> {
     /// Claims the key, returning a [`ClaimGuard`] on success or the entry that already exists.
     ///
+    /// If the store wrote the claim and its reply was lost, as after a timeout, the key stays
+    /// claimed until the lease ends.
+    ///
     /// # Errors
     ///
     /// Returns an error if the store operation fails.
@@ -322,6 +325,9 @@ impl<S: IdempotencyStore> OwnedClaimBuilder<S, WithFingerprint> {
     /// Claims the key, returning an [`OwnedClaimGuard`] on success or the entry that already
     /// exists.
     ///
+    /// If the store wrote the claim and its reply was lost, as after a timeout, the key stays
+    /// claimed until the lease ends.
+    ///
     /// # Errors
     ///
     /// Returns an error if the store operation fails.
@@ -506,7 +512,7 @@ pub enum ExecutionError<StoreError> {
     /// The side effect returned an error.
     #[error("side effect failed")]
     SideEffect(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// The store failed after the side effect ran, and nothing was cached.
+    /// The store failed after the side effect ran, and the response may not be cached.
     #[error("completion failed after the side effect ran")]
     Completion {
         /// The store error.

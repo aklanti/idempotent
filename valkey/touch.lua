@@ -13,7 +13,7 @@ end
 
 -- Only a live claim can be extended; a completed entry keeps its replay TTL.
 if stored[3] ~= 'in_progress' then
-  return 2
+  return 4
 end
 
 redis.call('PEXPIRE', KEYS[1], ARGV[3])

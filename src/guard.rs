@@ -272,15 +272,27 @@ impl<S: IdempotencyStore> Claim<'_, S> {
     /// shows its current entry. If the key is free, the response is cached with the new claim. If
     /// another attempt has taken it, that attempt keeps it, and the outcome reports what a
     /// retry gets.
+    ///
+    /// A completion that fails with a store error is tried once more.
     async fn cache(
         self,
         response: CachedResponse,
         completed_ttl: Duration,
     ) -> Result<CacheOutcome, S::Error> {
-        let FencedOutcome::Rejected(rejection) =
-            self.complete(response.clone(), completed_ttl).await?
-        else {
-            return Ok(CacheOutcome::Cached);
+        let completion = match self.complete(response.clone(), completed_ttl).await {
+            Ok(completion) => completion,
+            // The write may have applied with its reply lost, and the second try reports which.
+            Err(_error) => {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(key = %self.key, error = %_error, "the completion failed, trying again");
+                self.complete(response.clone(), completed_ttl).await?
+            }
+        };
+        let rejection = match completion {
+            FencedOutcome::Applied | FencedOutcome::Rejected(Rejection::AlreadyCompleted) => {
+                return Ok(CacheOutcome::Cached);
+            }
+            FencedOutcome::Rejected(rejection) => rejection,
         };
         #[cfg(feature = "tracing")]
         tracing::warn!(

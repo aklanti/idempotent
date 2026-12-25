@@ -29,9 +29,11 @@ pub enum FencedOutcome {
 /// The reason a store rejected a fencing-guarded operation.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Rejection {
+    /// This claim already completed, and the entry keeps the response it stored.
+    AlreadyCompleted,
     /// The supplied and expected fencing tokens do not match.
     FencingMismatch,
-    /// The key has no active claim. It expired, was removed, or this claim already completed.
+    /// The key has no entry. It expired or was removed.
     KeyExpired,
     /// The completing request's fingerprint does not match the claimed request.
     ///
@@ -55,6 +57,7 @@ impl FencedOutcome {
             1 => Some(Self::Rejected(Rejection::FencingMismatch)),
             2 => Some(Self::Rejected(Rejection::KeyExpired)),
             3 => Some(Self::Rejected(Rejection::FingerprintMismatch)),
+            4 => Some(Self::Rejected(Rejection::AlreadyCompleted)),
             _ => None,
         }
     }

@@ -97,9 +97,10 @@ pub trait IdempotencyStore: Send + Sync + 'static {
     /// The returned [`FencedOutcome`] reports whether the write applied or was rejected, and
     /// every store reports it the same way. If another attempt replaced the token, the rejection
     /// is a fencing mismatch, whether that attempt is still running or has already finished. If
-    /// the key has no active claim, or this claim already completed, the key has expired. If the
-    /// entry's fingerprint differs from the claimed one, the rejection is a fingerprint mismatch.
-    /// A rejected completion writes nothing.
+    /// this claim already completed, the rejection says so and the entry keeps the response it
+    /// stored. If the key has no entry, it has expired. If the entry's fingerprint differs from
+    /// the claimed one, the rejection is a fingerprint mismatch. A rejected completion writes
+    /// nothing.
     ///
     /// # Errors
     ///
@@ -113,9 +114,9 @@ pub trait IdempotencyStore: Send + Sync + 'static {
 
     /// Removes an idempotency entry if the fencing token still owns the claim.
     ///
-    /// A matching token removes the entry, a completed one included, and the claim can drop the
-    /// response it cached. A token another attempt replaced is a fencing mismatch, and a key
-    /// with no entry has expired.
+    /// A matching token removes a live claim. A completed entry stays, and the rejection reports
+    /// that the claim already completed; [`purge`](Self::purge) deletes one. A token another
+    /// attempt replaced is a fencing mismatch, and a key with no entry has expired.
     ///
     /// # Errors
     ///
@@ -129,7 +130,7 @@ pub trait IdempotencyStore: Send + Sync + 'static {
     /// Extends a key's processing lease by the given TTL while the fencing token matches the claim.
     ///
     /// It reports the same outcomes as [`complete`](Self::complete). If another attempt took the
-    /// key, the outcome is a fencing mismatch. If the key has already completed, it has expired.
+    /// key, the outcome is a fencing mismatch. A claim that already completed is rejected as such.
     ///
     /// # Errors
     ///

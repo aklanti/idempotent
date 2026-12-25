@@ -289,6 +289,7 @@ mod tests {
     use googletest::matchers::anything;
     use googletest::matchers::eq;
     use googletest::matchers::err;
+    use googletest::matchers::is_true;
     use googletest::matchers::ok;
     use googletest::matchers::pat;
 
@@ -464,6 +465,61 @@ mod tests {
     }
 
     #[gtest]
+    fn remove_keeps_completed_entry() {
+        let mut store = MemoryStoreActor::new();
+        let key = IdempotencyKey::new("lumumba").expect("valid key");
+        let fingerprint = DefaultFingerprintStrategy.compute(&"/submit".into(), &[]);
+        let InsertResult::Claimed { fencing_token } =
+            store.try_insert(key.clone(), IdempotencyEntry::new(fingerprint, TTL))
+        else {
+            panic!("expected a fresh claim");
+        };
+        let completed = IdempotencyEntry::new(fingerprint, TTL).complete(response(b"kept"), TTL);
+        store.complete(key.clone(), completed, fencing_token);
+
+        let removed = store.remove(&key, fencing_token);
+
+        expect_that!(
+            removed,
+            eq(FencedOutcome::Rejected(Rejection::AlreadyCompleted))
+        );
+        let replay = store.try_insert(key, IdempotencyEntry::new(fingerprint, TTL));
+        expect_that!(
+            replay,
+            pat!(InsertResult::Exists(pat!(ExistingEntry::Completed(
+                anything()
+            ))))
+        );
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn unreceived_claim_frees_key() {
+        let store = MemoryStore::builder().try_build().expect("build");
+        let key = IdempotencyKey::new("lumumba").expect("valid key");
+        let fingerprint = DefaultFingerprintStrategy.compute(&"/submit".into(), &[]);
+        let (reply, receiver) = oneshot::channel();
+        drop(receiver);
+        let command = Command::TryInsert {
+            key: key.clone(),
+            entry: IdempotencyEntry::new(fingerprint, TTL),
+            reply,
+        };
+        expect_that!(store.tx.send(command).await.is_ok(), is_true());
+
+        let second = store
+            .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
+            .await;
+
+        expect_that!(
+            second,
+            ok(pat!(InsertResult::Claimed {
+                fencing_token: anything()
+            }))
+        );
+    }
+
+    #[gtest]
     fn sweep_removes_expired_and_keeps_live() {
         let mut store = MemoryStoreActor::default();
         let expired = IdempotencyKey::new("lumumba").expect("valid key");
@@ -499,7 +555,10 @@ mod tests {
 
         let second = IdempotencyEntry::new(fingerprint, TTL).complete(response(b"second"), TTL);
         let rejected = store.complete(key.clone(), second, fencing_token);
-        expect_that!(rejected, eq(FencedOutcome::Rejected(Rejection::KeyExpired)));
+        expect_that!(
+            rejected,
+            eq(FencedOutcome::Rejected(Rejection::AlreadyCompleted))
+        );
 
         let replay = store.try_insert(key, IdempotencyEntry::new(fingerprint, TTL));
         let InsertResult::Exists(ExistingEntry::Completed(entry)) = replay else {
@@ -537,7 +596,7 @@ mod tests {
         );
         expect_that!(
             store.touch(&key, fencing_token, TTL),
-            eq(FencedOutcome::Rejected(Rejection::KeyExpired))
+            eq(FencedOutcome::Rejected(Rejection::AlreadyCompleted))
         );
 
         let replay = store.try_insert(key, IdempotencyEntry::new(fingerprint, TTL));

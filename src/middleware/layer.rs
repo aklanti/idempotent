@@ -1014,13 +1014,14 @@ mod service_tests {
         }
     }
 
-    /// A memory store with two switches, one that never responds to a claim and one that fails
-    /// every completion.
+    /// A memory store with three switches: one never responds to a claim, one fails every
+    /// completion, and one fails the next completion only.
     #[derive(Clone)]
     struct SwitchedStore {
         inner: MemoryStore,
         hang_claims: Arc<AtomicBool>,
         fail_completions: Arc<AtomicBool>,
+        fail_next_completion: Arc<AtomicBool>,
     }
 
     impl SwitchedStore {
@@ -1029,6 +1030,7 @@ mod service_tests {
                 inner: store(),
                 hang_claims: Arc::default(),
                 fail_completions: Arc::default(),
+                fail_next_completion: Arc::default(),
             }
         }
     }
@@ -1054,6 +1056,9 @@ mod service_tests {
             fencing_token: FencingToken,
         ) -> Result<FencedOutcome, Self::Error> {
             if self.fail_completions.load(Ordering::SeqCst) {
+                return Err(MemoryStoreError::TaskStopped);
+            }
+            if self.fail_next_completion.swap(false, Ordering::SeqCst) {
                 return Err(MemoryStoreError::TaskStopped);
             }
             self.inner.complete(key, entry, fencing_token).await
@@ -1578,6 +1583,25 @@ mod service_tests {
         assert_eq!(first.status(), StatusCode::CREATED);
         assert_eq!(&body(first).await[..], b"issued");
         assert_eq!(second.status(), StatusCode::CONFLICT);
+        assert_eq!(handler.runs(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_completion_is_tried_again() {
+        let store = SwitchedStore::new();
+        store.fail_next_completion.store(true, Ordering::SeqCst);
+        let handler = Handler::answering(StatusCode::CREATED, "issued");
+        let service = IdempotencyLayer::new(store)
+            .without_principal()
+            .layer(handler.clone());
+
+        let Ok(first) = service.clone().oneshot(post(Some(KEY), "{}")).await;
+        let Ok(second) = service.oneshot(post(Some(KEY), "{}")).await;
+
+        assert_eq!(first.status(), StatusCode::CREATED);
+        assert_eq!(second.status(), StatusCode::CREATED);
+        assert!(replayed(&second));
+        assert_eq!(&body(second).await[..], b"issued");
         assert_eq!(handler.runs(), 1);
     }
 

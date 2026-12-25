@@ -37,7 +37,10 @@ impl MemoryStoreActor {
                         Command::TryInsert {
                          key, entry, reply,
                         } => {
-                            let _ = reply.send(self.try_insert(key, entry));
+                            let unreceived = reply.send(self.try_insert(key.clone(), entry));
+                            if let Err(InsertResult::Claimed { fencing_token }) = unreceived {
+                                let _ = self.remove(&key, fencing_token);
+                            }
                         },
                         Command::Complete {
                             key, entry, fencing_token,
@@ -116,7 +119,7 @@ impl MemoryStoreActor {
             return Rejection::FencingMismatch.into();
         }
         let ExistingEntry::Processing(processing) = &record.existing else {
-            return Rejection::KeyExpired.into();
+            return Rejection::AlreadyCompleted.into();
         };
         if processing.fingerprint != entry.fingerprint {
             return Rejection::FingerprintMismatch.into();
@@ -128,18 +131,19 @@ impl MemoryStoreActor {
     }
 
     pub fn remove(&mut self, key: &IdempotencyKey, fencing_token: FencingToken) -> FencedOutcome {
-        match self.entries.get(key).filter(|record| !record.is_expired()) {
-            Some(record) if record.fencing_token == fencing_token => {
-                self.entries.remove(key);
-                FencedOutcome::Applied
-            }
-            Some(_) => {
-                #[cfg(feature = "tracing")]
-                tracing::warn!(key = %key, "remove rejected: fencing mismatch");
-                Rejection::FencingMismatch.into()
-            }
-            None => Rejection::KeyExpired.into(),
+        let Some(record) = self.entries.get(key).filter(|record| !record.is_expired()) else {
+            return Rejection::KeyExpired.into();
+        };
+        if record.fencing_token != fencing_token {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(key = %key, "remove rejected: fencing mismatch");
+            return Rejection::FencingMismatch.into();
         }
+        let ExistingEntry::Processing(_) = &record.existing else {
+            return Rejection::AlreadyCompleted.into();
+        };
+        self.entries.remove(key);
+        FencedOutcome::Applied
     }
 
     pub fn touch(
@@ -159,7 +163,7 @@ impl MemoryStoreActor {
             return Rejection::FencingMismatch.into();
         }
         let ExistingEntry::Processing(_) = &record.existing else {
-            return Rejection::KeyExpired.into();
+            return Rejection::AlreadyCompleted.into();
         };
         record.created_at = Instant::now();
         record.ttl = ttl;

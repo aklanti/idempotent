@@ -17,7 +17,7 @@ end
 
 -- Only a live claim can be completed; a completed entry keeps its cached response.
 if stored[4] ~= 'in_progress' then
-    return 2
+    return 4
 end
 
 local stored_fingerprint = stored[3]
