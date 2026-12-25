@@ -262,12 +262,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let acting_user: Option<&ActingUser> = parts.extensions.get();
         acting_user.map(|acting_user| acting_user.id.clone())
     });
-    let tracker = layer.tracker();
+    let drain = layer.drain();
     let app: Router = Router::new().route("/credentials", post(issue)).layer(layer);
 
     // Serve `app`. Once the listener has stopped, drain the handlers still running.
-    tracker.close();
-    tracker.wait().await;
+    drain.await;
     Ok(())
 }
 ```

@@ -5,10 +5,10 @@
 //! told otherwise. A request without one is forwarded untouched, and so is any request with a
 //! safe method, since there is no side effect to protect.
 //!
-//! The wrapped service sees the request body it was given and returns its own response body.
-//! Both are bounded by `From<Bytes>`, which axum's body and `Full<Bytes>` implement. hyper's
-//! `Incoming` does not, and a plain hyper server maps its body first. Each request with a key
-//! runs in a spawned task, and the service must be called inside a Tokio runtime.
+//! Any request and response body with `Bytes` data fits. The wrapped service receives its
+//! requests with an [`IdempotencyBody`], and the layer returns its responses with one. Each
+//! request with a key runs in a spawned task, and the service must be called inside a Tokio
+//! runtime.
 //!
 //! # What a request with a key gets
 //!
@@ -75,16 +75,19 @@
 //!
 //! # Shutdown
 //!
-//! Stop accepting connections, then close the [`tracker`](IdempotencyLayer::tracker) and wait
-//! on it with a deadline, logging [`in_flight`](IdempotencyLayer::in_flight) while it waits.
+//! Stop accepting connections, then await [`drain`](IdempotencyLayer::drain) with a deadline,
+//! logging [`in_flight`](IdempotencyLayer::in_flight) while it waits.
 //! A deploy that skips this cuts every running handler off and turns every retry into a second
 //! run.
 
 #[cfg(feature = "axum")]
 mod axum;
+mod body;
 mod layer;
 pub mod rejection;
 
+#[doc(inline)]
+pub use self::body::IdempotencyBody;
 #[doc(inline)]
 pub use self::layer::IdempotencyLayer;
 #[doc(inline)]

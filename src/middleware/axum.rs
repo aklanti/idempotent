@@ -2,6 +2,7 @@
 
 use axum::body::Body;
 use axum::extract::FromRequestParts;
+use axum::extract::OptionalFromRequestParts;
 use axum::response::IntoResponse;
 use axum::response::Response;
 use http::request::Parts;
@@ -17,23 +18,43 @@ impl IntoResponse for IdempotencyRejection {
     }
 }
 
+/// Returns the key the layer resolved, or the one in the idempotency-key header.
+fn request_key(parts: &Parts) -> Result<Option<IdempotencyKey>, IdempotencyRejection> {
+    let resolved: Option<&IdempotencyKey> = parts.extensions.get();
+    if let Some(key) = resolved {
+        return Ok(Some(key.clone()));
+    }
+    let sent = parts
+        .headers
+        .get(DEFAULT_HEADER)
+        .map(IdempotencyKey::try_from)
+        .transpose()?;
+    Ok(sent)
+}
+
 /// Extracts the key the layer resolved, scope included.
 ///
-/// Without the layer, the key is read from the idempotency-key header. A handler that takes
-/// the key makes it required. A request without one is rejected with 400, even when the layer
-/// forwards requests without a key.
+/// Without the layer, the key is read from the idempotency-key header. The layer resolves no
+/// key for a safe method, and the extractor then returns the key as the client sent it. A
+/// handler that takes the key makes it required. A request without one is rejected with 400,
+/// even when the layer forwards requests without a key.
 impl<S: Send + Sync> FromRequestParts<S> for IdempotencyKey {
     type Rejection = IdempotencyRejection;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        if let Some(key) = parts.extensions.get::<Self>() {
-            return Ok(key.clone());
-        }
-        let value = parts
-            .headers
-            .get(DEFAULT_HEADER)
-            .ok_or(IdempotencyRejection::MissingKey)?;
-        IdempotencyKey::try_from(value).map_err(IdempotencyRejection::InvalidKey)
+        request_key(parts)?.ok_or(IdempotencyRejection::MissingKey)
+    }
+}
+
+/// Extracts the key of a request that has one, and nothing otherwise.
+impl<S: Send + Sync> OptionalFromRequestParts<S> for IdempotencyKey {
+    type Rejection = IdempotencyRejection;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> Result<Option<Self>, Self::Rejection> {
+        request_key(parts)
     }
 }
 
@@ -134,6 +155,18 @@ mod tests {
         let expected = IdempotencyKey::with_principal("did:web:alice.example", key.as_str())
             .expect("a DID is a principal");
         assert_eq!(&body(response).await[..], expected.as_str().as_bytes());
+    }
+
+    #[tokio::test]
+    async fn optional_extractor_returns_none_when_header_is_absent() {
+        let router = Router::new().route(
+            "/credentials",
+            post(|key: Option<IdempotencyKey>| async move { key.is_some().to_string() }),
+        );
+
+        let Ok(response) = router.oneshot(request(None)).await;
+
+        assert_eq!(&body(response).await[..], b"false");
     }
 
     #[tokio::test]

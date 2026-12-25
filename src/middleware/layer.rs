@@ -30,6 +30,7 @@ use tokio_util::task::TaskTracker;
 use tower::Layer;
 use tower::Service;
 
+use super::body::IdempotencyBody;
 use super::rejection::IdempotencyRejection;
 use crate::CacheOutcome;
 use crate::CachedResponse;
@@ -55,7 +56,7 @@ use crate::fingerprint::FingerprintStrategy;
 pub struct Unprocessed;
 
 /// A boxed error.
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub(super) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The header the key is read from by default.
 pub(super) const DEFAULT_HEADER: HeaderName = HeaderName::from_static("idempotency-key");
@@ -100,9 +101,7 @@ impl<S> Settings<S> {
                 Ok(None)
             };
         };
-        IdempotencyKey::try_from(value)
-            .map(Some)
-            .map_err(IdempotencyRejection::InvalidKey)
+        Ok(Some(IdempotencyKey::try_from(value)?))
     }
 
     /// Scopes the key to the request's principal when a hook is set.
@@ -149,11 +148,10 @@ impl<S> Settings<S> {
 ///         acting_user.map(|acting_user| acting_user.id.clone())
 ///     })
 ///     .max_in_flight(512);
-/// let tracker = layer.tracker();
+/// let drain = layer.drain();
 ///
 /// // Serve with the layer. Once the listener has stopped, drain what is still running.
-/// tracker.close();
-/// tokio::time::timeout(Duration::from_secs(30), tracker.wait()).await?;
+/// tokio::time::timeout(Duration::from_secs(30), drain).await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -217,8 +215,7 @@ impl<S> IdempotencyLayer<S, PrincipalUnset> {
             let principal = hook(parts)
                 .filter(|principal| !principal.is_empty())
                 .ok_or(IdempotencyRejection::MissingPrincipal)?;
-            IdempotencyKey::with_principal(principal, key.as_str())
-                .map_err(IdempotencyRejection::InvalidKey)
+            Ok(IdempotencyKey::with_principal(principal, key.as_str())?)
         }));
         IdempotencyLayer {
             settings,
@@ -317,16 +314,19 @@ impl<S, State> IdempotencyLayer<S, State> {
     /// request with a key outlives the response future, so this is the one limit that sees it.
     /// A limit outside the layer does not. A request shed here has made no store call.
     pub fn max_in_flight(mut self, limit: usize) -> Self {
-        self.settings.max_in_flight = Arc::new(Semaphore::new(limit));
+        self.settings.max_in_flight = Arc::new(Semaphore::new(limit.min(Semaphore::MAX_PERMITS)));
         self
     }
 
-    /// Returns the tracker of the work the layer detached, for the shutdown path.
+    /// Returns a future that completes once every request with a key has finished.
     ///
-    /// Close it once connections are no longer accepted, then wait on it. The layer never
-    /// closes it.
-    pub fn tracker(&self) -> TaskTracker {
-        self.settings.tracker.clone()
+    /// Await it on the shutdown path, once connections are no longer accepted.
+    pub fn drain(&self) -> impl Future<Output = ()> + Send + use<S, State> {
+        let tracker = self.settings.tracker.clone();
+        async move {
+            tracker.close();
+            tracker.wait().await;
+        }
     }
 
     /// Returns the number of requests with a key currently running.
@@ -384,19 +384,20 @@ impl<S, Inner: fmt::Debug> fmt::Debug for IdempotencyService<S, Inner> {
 impl<S, Inner, ReqBody, ResBody> Service<Request<ReqBody>> for IdempotencyService<S, Inner>
 where
     S: IdempotencyStore,
-    Inner: Service<Request<ReqBody>, Response = Response<ResBody>> + Clone + Send + 'static,
+    Inner: Service<Request<IdempotencyBody<ReqBody>>, Response = Response<ResBody>>
+        + Clone
+        + Send
+        + 'static,
     Inner::Future: Send + 'static,
     Inner::Error: Send + 'static,
-    ReqBody: Body + From<Bytes> + Send + 'static,
-    ReqBody::Data: Send,
+    ReqBody: Body<Data = Bytes> + Send + 'static,
     ReqBody::Error: Into<BoxError>,
-    ResBody: Body + From<Bytes> + Send + 'static,
-    ResBody::Data: Send,
+    ResBody: Body<Data = Bytes> + Send + 'static,
     ResBody::Error: Into<BoxError>,
 {
     type Error = Inner::Error;
     type Future = ResponseFuture<Inner::Future, ResBody, Inner::Error>;
-    type Response = Response<ResBody>;
+    type Response = Response<IdempotencyBody<ResBody>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
@@ -407,14 +408,18 @@ where
         let mut inner = std::mem::replace(&mut self.inner, clone);
 
         if request.method().is_safe() {
-            return ResponseFuture::passthrough(inner.call(request));
+            return ResponseFuture::passthrough(
+                inner.call(request.map(IdempotencyBody::forwarded)),
+            );
         }
         let key = match self.settings.client_key(request.headers()) {
             Ok(Some(key)) => key,
             Ok(None) => {
                 #[cfg(feature = "tracing")]
                 tracing::trace!("no idempotency key, passing through");
-                return ResponseFuture::passthrough(inner.call(request));
+                return ResponseFuture::passthrough(
+                    inner.call(request.map(IdempotencyBody::forwarded)),
+                );
             }
             Err(rejection) => {
                 #[cfg(feature = "tracing")]
@@ -479,13 +484,13 @@ async fn handle<S, Inner, ReqBody, ResBody>(
     key: IdempotencyKey,
     _permit: OwnedSemaphorePermit,
     mut gone: oneshot::Sender<Infallible>,
-) -> Result<Response<ResBody>, Inner::Error>
+) -> Result<Response<IdempotencyBody<ResBody>>, Inner::Error>
 where
     S: IdempotencyStore,
-    Inner: Service<Request<ReqBody>, Response = Response<ResBody>>,
-    ReqBody: Body + From<Bytes>,
+    Inner: Service<Request<IdempotencyBody<ReqBody>>, Response = Response<ResBody>>,
+    ReqBody: Body,
     ReqBody::Error: Into<BoxError>,
-    ResBody: Body + From<Bytes>,
+    ResBody: Body,
     ResBody::Error: Into<BoxError>,
 {
     let buffered = tokio::select! {
@@ -529,7 +534,7 @@ where
     };
 
     parts.extensions.insert(key.clone());
-    let request = Request::from_parts(parts, ReqBody::from(bytes));
+    let request = Request::from_parts(parts, IdempotencyBody::from(bytes));
     let response = match guard.run(inner.call(request)).await {
         Ok(response) => response,
         Err(error) => {
@@ -560,7 +565,7 @@ where
             }
             Err(error) => store_failed("release", &error),
         }
-        return Ok(response);
+        return Ok(response.map(IdempotencyBody::forwarded));
     }
     let (parts, body) = response.into_parts();
     let fits = body
@@ -573,7 +578,10 @@ where
         #[cfg(feature = "tracing")]
         tracing::warn!("response is streaming or over the cache cap, returning it uncached");
         settle_uncached(guard, settings.completed_ttl).await;
-        return Ok(Response::from_parts(parts, body));
+        return Ok(Response::from_parts(
+            parts,
+            IdempotencyBody::forwarded(body),
+        ));
     }
     let bytes = match Limited::new(body, settings.max_body_size).collect().await {
         Ok(collected) => collected.to_bytes(),
@@ -609,7 +617,7 @@ where
             store_failed("completion", &error);
         }
     }
-    Ok(Response::from_parts(parts, ResBody::from(bytes)))
+    Ok(Response::from_parts(parts, IdempotencyBody::from(bytes)))
 }
 
 /// Completes the key with the 409 a retry gets when the handler ran and its response is not kept.
@@ -720,9 +728,9 @@ pin_project_lite::pin_project! {
     #[project = KindProj]
     enum Kind<F, B, E> {
         Passthrough { #[pin] future: F },
-        Rejected { response: Option<Response<B>> },
+        Rejected { response: Option<Response<IdempotencyBody<B>>> },
         Detached {
-            task: JoinHandle<Result<Response<B>, E>>,
+            task: JoinHandle<Result<Response<IdempotencyBody<B>>, E>>,
             _waiting: oneshot::Receiver<Infallible>,
         },
     }
@@ -741,10 +749,7 @@ impl<F, B, E> ResponseFuture<F, B, E> {
         }
     }
 
-    fn rejected(rejection: IdempotencyRejection) -> Self
-    where
-        B: From<Bytes>,
-    {
+    fn rejected(rejection: IdempotencyRejection) -> Self {
         Self {
             kind: Kind::Rejected {
                 response: Some(rejection.render()),
@@ -753,7 +758,7 @@ impl<F, B, E> ResponseFuture<F, B, E> {
     }
 
     const fn detached(
-        task: JoinHandle<Result<Response<B>, E>>,
+        task: JoinHandle<Result<Response<IdempotencyBody<B>>, E>>,
         waiting: oneshot::Receiver<Infallible>,
     ) -> Self {
         Self {
@@ -768,13 +773,14 @@ impl<F, B, E> ResponseFuture<F, B, E> {
 impl<F, B, E> Future for ResponseFuture<F, B, E>
 where
     F: Future<Output = Result<Response<B>, E>>,
-    B: From<Bytes>,
 {
-    type Output = Result<Response<B>, E>;
+    type Output = Result<Response<IdempotencyBody<B>>, E>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.project().kind.project() {
-            KindProj::Passthrough { future } => future.poll(cx),
+            KindProj::Passthrough { future } => future
+                .poll(cx)
+                .map_ok(|response| response.map(IdempotencyBody::forwarded)),
             KindProj::Rejected { response } => Poll::Ready(Ok(response
                 .take()
                 .expect("ResponseFuture polled after completion"))),
@@ -1030,13 +1036,13 @@ mod service_tests {
     #[derive(Clone)]
     struct Handler {
         runs: Arc<AtomicUsize>,
-        respond: Arc<dyn Fn(Request<TestBody>) -> HandlerFuture + Send + Sync>,
+        respond: Arc<dyn Fn(Request<IdempotencyBody<TestBody>>) -> HandlerFuture + Send + Sync>,
     }
 
     impl Handler {
         fn new<F, Fut>(respond: F) -> Self
         where
-            F: Fn(Request<TestBody>) -> Fut + Send + Sync + 'static,
+            F: Fn(Request<IdempotencyBody<TestBody>>) -> Fut + Send + Sync + 'static,
             Fut: Future<Output = Response<TestBody>> + Send + 'static,
         {
             Self {
@@ -1084,7 +1090,7 @@ mod service_tests {
         }
     }
 
-    impl Service<Request<TestBody>> for Handler {
+    impl Service<Request<IdempotencyBody<TestBody>>> for Handler {
         type Error = Infallible;
         type Future = HandlerFuture;
         type Response = Response<TestBody>;
@@ -1093,7 +1099,7 @@ mod service_tests {
             Poll::Ready(Ok(()))
         }
 
-        fn call(&mut self, request: Request<TestBody>) -> HandlerFuture {
+        fn call(&mut self, request: Request<IdempotencyBody<TestBody>>) -> HandlerFuture {
             self.runs.fetch_add(1, Ordering::SeqCst);
             (self.respond)(request)
         }
@@ -1192,7 +1198,7 @@ mod service_tests {
         request.body(TestBody::from(body)).expect("valid request")
     }
 
-    async fn body(response: Response<TestBody>) -> Bytes {
+    async fn body(response: Response<IdempotencyBody<TestBody>>) -> Bytes {
         response
             .into_body()
             .collect()
@@ -1201,21 +1207,21 @@ mod service_tests {
             .to_bytes()
     }
 
-    fn rejection(response: &Response<TestBody>) -> Option<&str> {
+    fn rejection(response: &Response<IdempotencyBody<TestBody>>) -> Option<&str> {
         response
             .headers()
             .get("idempotent-rejection")
             .and_then(|value| value.to_str().ok())
     }
 
-    fn retry_after(response: &Response<TestBody>) -> Option<&[u8]> {
+    fn retry_after(response: &Response<IdempotencyBody<TestBody>>) -> Option<&[u8]> {
         response
             .headers()
             .get(header::RETRY_AFTER)
             .map(HeaderValue::as_bytes)
     }
 
-    fn replayed(response: &Response<TestBody>) -> bool {
+    fn replayed(response: &Response<IdempotencyBody<TestBody>>) -> bool {
         response.headers().contains_key(REPLAYED)
     }
 
@@ -1755,6 +1761,18 @@ mod service_tests {
     }
 
     #[tokio::test]
+    async fn max_in_flight_admits_request_at_largest_cap() {
+        let service = IdempotencyLayer::new(store())
+            .without_principal()
+            .max_in_flight(usize::MAX)
+            .layer(Handler::answering(StatusCode::OK, "done"));
+
+        let Ok(response) = service.oneshot(post(Some(KEY), "{}")).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn dropped_response_future_ends_stalled_upload() {
         let layer = IdempotencyLayer::new(store()).without_principal();
         let mut service = layer.layer(Handler::answering(StatusCode::OK, "done"));
@@ -1777,7 +1795,7 @@ mod service_tests {
     }
 
     #[tokio::test]
-    async fn tracker_waits_for_detached_work() {
+    async fn drain_completes_after_detached_work() {
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let layer = IdempotencyLayer::new(store()).without_principal();
@@ -1786,9 +1804,7 @@ mod service_tests {
         let client = tokio::spawn(service.oneshot(post(Some(KEY), "{}")));
         started.notified().await;
         client.abort();
-        let tracker = layer.tracker();
-        tracker.close();
-        let drained = tokio::spawn(async move { tracker.wait().await });
+        let drained = tokio::spawn(layer.drain());
         tokio::task::yield_now().await;
 
         assert_eq!(layer.in_flight(), 1);

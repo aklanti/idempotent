@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Free the key for a response with the new `middleware::Unprocessed` extension, where `cache-control: no-store` freed it; a `no-store` response is cached
 - Free the key for a 401, 425 or 429 response, where it was cached
 - Stop storing and replaying a `set-cookie` header
+- Replace `IdempotencyLayer::tracker` with `drain`, a future that completes once every request with a key has finished
+- Wrap a service with any request and response body that has `Bytes` data, where both had to implement `From<Bytes>`; the wrapped service receives `Request<IdempotencyBody<_>>` and the layer returns `Response<IdempotencyBody<_>>`
 
 ### Fixes
 
@@ -41,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Renew the lease of a guard from `try_insert`, where the builder's `keep_alive` was ignored
 - Write a digest of the key to spans and logs, where the key itself was written
 - Abandon an upload whose response future is dropped before the key is claimed, where its task read on and kept its permit, and reject a request whose declared body is over the cap before a task starts
+- Accept any cap in `IdempotencyLayer::max_in_flight`, where one over the semaphore's maximum panicked
 - Complete the key with a 409, `IdempotencyRejection::ResponseNotCached`, for a response that is streaming, over the cap or fails to read, where the claim lapsed and a later retry ran the handler again
 
 ### Features
@@ -50,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implement `FromStr`, `TryFrom<String>`, `AsRef<str>`, `Borrow<str>` and `Ord` for `IdempotencyKey`, and `From<IdempotencyKey>` for `String`
 - Add `Fingerprint::get`, and `with_fingerprint` on both claim builders for a fingerprint computed elsewhere
 - Implement `Debug` for the builders, the guards and the claim outcomes, `Clone`, `PartialEq` and `Eq` for `Error`, `MemoryStoreError`, `ExecutionOutcome` and `CacheOutcome`, and `Hash` for `FencingToken` and `Fingerprint`
+- Implement `Display`, `Error` and `From<Error>` for `IdempotencyRejection`
+- Extract `Option<IdempotencyKey>` in an axum handler
 - Implement `Extend` and `IntoIterator` for `Metadata`, add `len` and `is_empty`, and take `impl Into<Bytes>` in `append`
 
 ## [3.0.0](https://github.com/aklanti/idempotent/compare/v2.0.0...v3.0.0) - 2026-07-11
