@@ -315,7 +315,9 @@ impl<S: IdempotencyStore> Claim<'_, S> {
         };
         tokio::select! {
             output = work => output,
-            never = renew(|ttl| self.touch(ttl), self.key, self.entry.ttl, ceiling) => match never {},
+            never = renew(
+                |ttl| self.touch(ttl), self.key, self.entry.ttl, ceiling
+            ) => match never {},
         }
     }
 

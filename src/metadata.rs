@@ -58,8 +58,8 @@ impl FromIterator<(String, Bytes)> for Metadata {
 }
 
 impl IntoIterator for Metadata {
-    type Item = (String, Bytes);
     type IntoIter = vec::IntoIter<(String, Bytes)>;
+    type Item = (String, Bytes);
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
@@ -67,9 +67,9 @@ impl IntoIterator for Metadata {
 }
 
 impl<'a> IntoIterator for &'a Metadata {
-    type Item = (&'a str, &'a Bytes);
     type IntoIter =
         iter::Map<slice::Iter<'a, (String, Bytes)>, fn(&'a (String, Bytes)) -> Self::Item>;
+    type Item = (&'a str, &'a Bytes);
 
     fn into_iter(self) -> Self::IntoIter {
         let pair: fn(&'a (String, Bytes)) -> Self::Item = |(name, value)| (name.as_str(), value);
