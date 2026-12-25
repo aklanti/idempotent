@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Send 422 for a key reused with a different request, where it was 400
 - Reject a request with two idempotency-key headers with 400, `IdempotencyRejection::DuplicateKey`, where the first one was used
 - Give `Error::KeyTooLong` the fields `len` and `max`; under a principal they are the client key's own length and its limit of 222
+- Rename the middleware's span to `IdempotencyService::call` and its `http.method` field to `http.request.method`, and record the rejection's code as the `outcome` of a rejected request
+- Take a hook that returns any `AsRef<str>` in `IdempotencyLayer::principal`, which adds a second type parameter
 - Replace `IdempotencyLayer::tracker` with `drain`, a future that completes once every request with a key has finished
 - Wrap a service with any request and response body that has `Bytes` data, where both had to implement `From<Bytes>`; the wrapped service receives `Request<IdempotencyBody<_>>` and the layer returns `Response<IdempotencyBody<_>>`
 

@@ -4,8 +4,11 @@ use std::convert::Infallible;
 use std::fmt;
 use std::iter;
 use std::marker::PhantomData;
+use std::mem;
+use std::panic;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
@@ -20,6 +23,7 @@ use http::StatusCode;
 use http::header;
 use http::header::AsHeaderName;
 use http::request::Parts;
+use http::uri::PathAndQuery;
 use http_body::Body;
 use http_body_util::BodyExt;
 use http_body_util::LengthLimitError;
@@ -28,6 +32,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::time;
 use tokio_util::task::TaskTracker;
 use tower_layer::Layer;
 use tower_service::Service;
@@ -47,6 +52,7 @@ use crate::Metadata;
 use crate::ReplayOutcome;
 use crate::entry::Completed;
 use crate::entry::Processing;
+use crate::error::BoxError;
 use crate::fencing_token::FencingToken;
 use crate::fingerprint::DefaultFingerprintStrategy;
 use crate::fingerprint::FingerprintStrategy;
@@ -57,18 +63,15 @@ use crate::fingerprint::FingerprintStrategy;
 #[derive(Debug, Clone, Copy)]
 pub struct Unprocessed;
 
-/// A boxed error.
-pub(super) type BoxError = Box<dyn std::error::Error + Send + Sync>;
-
 /// The header the key is read from by default.
 pub(super) const DEFAULT_HEADER: HeaderName = HeaderName::from_static("idempotency-key");
 /// Marks a response served from the cache.
 const REPLAYED: HeaderName = HeaderName::from_static("idempotent-replayed");
-const DEFAULT_PROCESSING_TTL: Duration = Duration::from_secs(60);
-const DEFAULT_COMPLETED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const DEFAULT_PROCESSING_TTL: Duration = Duration::from_mins(1);
+const DEFAULT_COMPLETED_TTL: Duration = Duration::from_hours(24);
 const DEFAULT_MAX_BODY_SIZE: usize = 1 << 20;
 const DEFAULT_STORE_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(10 * 60);
+const DEFAULT_KEEP_ALIVE: Duration = Duration::from_mins(10);
 
 /// A hook that scopes a client's key to the principal of its request.
 type PrincipalHook =
@@ -220,16 +223,17 @@ impl<S> IdempotencyLayer<S, PrincipalUnset> {
     /// client 222 bytes. A hook that returns nothing, or an empty string, rejects the request
     /// with 400.
     #[cfg(feature = "aws-lc-rs")]
-    pub fn principal<F>(self, hook: F) -> IdempotencyLayer<S, PrincipalSet>
+    pub fn principal<F, P>(self, hook: F) -> IdempotencyLayer<S, PrincipalSet>
     where
-        F: Fn(&Parts) -> Option<String> + Send + Sync + 'static,
+        F: Fn(&Parts) -> Option<P> + Send + Sync + 'static,
+        P: AsRef<str>,
     {
         let mut settings = self.settings;
         settings.principal = Some(Arc::new(move |parts, key| {
             let principal = hook(parts)
-                .filter(|principal| !principal.is_empty())
+                .filter(|principal| !principal.as_ref().is_empty())
                 .ok_or(IdempotencyRejection::MissingPrincipal)?;
-            Ok(IdempotencyKey::with_principal(principal, key.as_str())?)
+            Ok(IdempotencyKey::with_principal(principal, key)?)
         }));
         IdempotencyLayer {
             settings,
@@ -432,33 +436,23 @@ where
                     self.inner.call(request.map(IdempotencyBody::forwarded)),
                 );
             }
-            Err(rejection) => {
-                #[cfg(feature = "tracing")]
-                tracing::warn!(rejection = rejection.code(), "request rejected");
-                return ResponseFuture::rejected(rejection);
-            }
+            Err(rejection) => return ResponseFuture::rejected(rejection),
         };
         let (parts, body) = request.into_parts();
         let key = match self.settings.principal_key(&parts, key) {
             Ok(key) => key,
-            Err(rejection) => {
-                #[cfg(feature = "tracing")]
-                tracing::warn!(rejection = rejection.code(), "request rejected");
-                return ResponseFuture::rejected(rejection);
-            }
+            Err(rejection) => return ResponseFuture::rejected(rejection),
         };
         let over_cap = u64::try_from(self.settings.max_body_size)
             .is_ok_and(|max| body.size_hint().lower() > max);
         if over_cap {
-            #[cfg(feature = "tracing")]
-            tracing::warn!("request body exceeds max_body_size");
             return ResponseFuture::rejected(IdempotencyRejection::BodyTooLarge);
         }
         #[cfg(feature = "tracing")]
         let span = tracing::info_span!(
-            "idempotent.middleware",
+            "IdempotencyService::call",
             idempotency_key = %key.digest(),
-            http.method = %parts.method,
+            http.request.method = %parts.method,
             url.path = parts.uri.path(),
             outcome = tracing::field::Empty,
         );
@@ -466,15 +460,14 @@ where
             Ok(permit) => permit,
             Err(rejection) => {
                 #[cfg(feature = "tracing")]
-                {
-                    span.record("outcome", "overloaded");
-                    tracing::warn!(parent: &span, "max_in_flight reached, shedding");
-                }
+                span.record("outcome", rejection.code());
+                #[cfg(feature = "tracing")]
+                let _entered = span.enter();
                 return ResponseFuture::rejected(rejection);
             }
         };
         let clone = self.inner.clone();
-        let inner = std::mem::replace(&mut self.inner, clone);
+        let inner = mem::replace(&mut self.inner, clone);
         let settings = Arc::clone(&self.settings);
         let (gone, waiting) = oneshot::channel();
         let future = handle(settings, inner, parts, body, key, permit, gone);
@@ -514,18 +507,14 @@ where
         }
     };
     let bytes = match buffered {
-        Ok(Buffered::Bytes(bytes)) => bytes,
-        Ok(Buffered::TooLarge) => {
-            outcome("rejected");
-            #[cfg(feature = "tracing")]
-            tracing::warn!("request body exceeds max_body_size");
-            return Ok(IdempotencyRejection::BodyTooLarge.render());
+        Ok(bytes) => bytes,
+        Err(error) if is_length_limit(&*error) => {
+            return Ok(reject(IdempotencyRejection::BodyTooLarge));
         }
         Err(_error) => {
-            outcome("rejected");
             #[cfg(feature = "tracing")]
             tracing::warn!(error = %_error, "request body failed");
-            return Ok(IdempotencyRejection::RequestBodyFailed.render());
+            return Ok(reject(IdempotencyRejection::RequestBodyFailed));
         }
     };
     let claim = settings
@@ -540,9 +529,8 @@ where
             fingerprint,
         }) => return Ok(replay_or_reject(existing.replay(fingerprint))),
         Err(error) => {
-            outcome("error");
             store_failed("claim", &error);
-            return Ok(IdempotencyRejection::StoreError.render());
+            return Ok(reject(IdempotencyRejection::StoreError));
         }
     };
 
@@ -596,14 +584,13 @@ where
             IdempotencyBody::forwarded(body),
         ));
     }
-    let bytes = match Limited::new(body, settings.max_body_size).collect().await {
-        Ok(collected) => collected.to_bytes(),
+    let bytes = match buffer(body, settings.max_body_size).await {
+        Ok(bytes) => bytes,
         Err(_error) => {
-            outcome("error");
             #[cfg(feature = "tracing")]
             tracing::warn!(error = %_error, "response body failed while it was read for the cache");
             settle_uncached(guard, settings.completed_ttl).await;
-            return Ok(IdempotencyRejection::ResponseBodyFailed.render());
+            return Ok(reject(IdempotencyRejection::ResponseBodyFailed));
         }
     };
     let cached = CachedResponse {
@@ -652,13 +639,30 @@ async fn settle_uncached<S: IdempotencyStore>(
 }
 
 /// Returns the method, the path, and the query of the request.
-fn operation(parts: &http::request::Parts) -> String {
+fn operation(parts: &Parts) -> String {
     let target = parts
         .uri
         .path_and_query()
-        .map_or(parts.uri.path(), http::uri::PathAndQuery::as_str);
+        .map_or(parts.uri.path(), PathAndQuery::as_str);
     format!("{} {target}", parts.method)
 }
+
+/// Records the code of a rejection on the span and renders the response.
+fn reject<B: From<Bytes>>(rejection: IdempotencyRejection) -> Response<B> {
+    outcome(rejection.code());
+    log_rejection(&rejection);
+    rejection.render()
+}
+
+/// Logs a rejection at warn with its code.
+#[cfg(feature = "tracing")]
+fn log_rejection(rejection: &IdempotencyRejection) {
+    tracing::warn!(rejection = rejection.code(), "request rejected");
+}
+
+/// Logs a rejection at warn with its code.
+#[cfg(not(feature = "tracing"))]
+const fn log_rejection(_rejection: &IdempotencyRejection) {}
 
 /// Records the outcome of the request on its span.
 #[cfg(feature = "tracing")]
@@ -672,13 +676,13 @@ const fn outcome(_value: &'static str) {}
 
 /// Logs a failed store call at error, telling a timeout from a failure.
 #[cfg(feature = "tracing")]
-fn store_failed<E: std::fmt::Display>(operation: &'static str, error: &TimeoutStoreError<E>) {
+fn store_failed<E: fmt::Display>(operation: &'static str, error: &TimeoutStoreError<E>) {
     match error {
-        TimeoutStoreError::Store(source) => {
-            tracing::error!(operation, error = %source, "store operation failed");
-        }
         TimeoutStoreError::Elapsed(timeout) => {
             tracing::error!(operation, ?timeout, "store operation timed out");
+        }
+        TimeoutStoreError::Store(source) => {
+            tracing::error!(operation, error = %source, "store operation failed");
         }
     }
 }
@@ -696,18 +700,8 @@ fn replay_or_reject<B: From<Bytes>>(reply: ReplayOutcome) -> Response<B> {
             tracing::info!("replaying the cached response");
             replay(cached)
         }
-        ReplayOutcome::InFlight => {
-            outcome("in_flight");
-            #[cfg(feature = "tracing")]
-            tracing::warn!("another request holds the key, returning 409");
-            IdempotencyRejection::InFlight.render()
-        }
-        ReplayOutcome::FingerprintMismatch => {
-            outcome("mismatch");
-            #[cfg(feature = "tracing")]
-            tracing::warn!("the key was reused with a different request, returning 422");
-            IdempotencyRejection::FingerprintMismatch.render()
-        }
+        ReplayOutcome::InFlight => reject(IdempotencyRejection::InFlight),
+        ReplayOutcome::FingerprintMismatch => reject(IdempotencyRejection::FingerprintMismatch),
     }
 }
 
@@ -720,7 +714,7 @@ fn replay<B: From<Bytes>>(cached: CachedResponse) -> Response<B> {
     for (name, value) in cached.metadata.iter() {
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_bytes(value),
+            HeaderValue::from_maybe_shared(value.clone()),
         ) {
             headers.append(name, value);
         }
@@ -740,12 +734,12 @@ pin_project_lite::pin_project! {
 pin_project_lite::pin_project! {
     #[project = KindProj]
     enum Kind<F, B, E> {
-        Passthrough { #[pin] future: F },
-        Rejected { response: Option<Response<IdempotencyBody<B>>> },
         Detached {
             task: JoinHandle<Result<Response<IdempotencyBody<B>>, E>>,
             _waiting: oneshot::Receiver<Infallible>,
         },
+        Passthrough { #[pin] future: F },
+        Rejected { response: Option<Response<IdempotencyBody<B>>> },
     }
 }
 
@@ -763,6 +757,7 @@ impl<F, B, E> ResponseFuture<F, B, E> {
     }
 
     fn rejected(rejection: IdempotencyRejection) -> Self {
+        log_rejection(&rejection);
         Self {
             kind: Kind::Rejected {
                 response: Some(rejection.render()),
@@ -791,21 +786,21 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.project().kind.project() {
+            KindProj::Detached { task, .. } => match task::ready!(Pin::new(task).poll(cx)) {
+                Ok(result) => Poll::Ready(result),
+                Err(error) if error.is_panic() => panic::resume_unwind(error.into_panic()),
+                Err(_cancelled) => {
+                    let rejection = IdempotencyRejection::Shutdown;
+                    log_rejection(&rejection);
+                    Poll::Ready(Ok(rejection.render()))
+                }
+            },
             KindProj::Passthrough { future } => future
                 .poll(cx)
                 .map_ok(|response| response.map(IdempotencyBody::forwarded)),
             KindProj::Rejected { response } => Poll::Ready(Ok(response
                 .take()
                 .expect("ResponseFuture polled after completion"))),
-            KindProj::Detached { task, .. } => match std::task::ready!(Pin::new(task).poll(cx)) {
-                Ok(result) => Poll::Ready(result),
-                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-                Err(_cancelled) => {
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!("runtime shut down before the handler finished");
-                    Poll::Ready(Ok(IdempotencyRejection::Shutdown.render()))
-                }
-            },
         }
     }
 }
@@ -820,12 +815,12 @@ struct TimeoutStore<S> {
 /// The error of a store call with a timeout.
 #[derive(Debug, thiserror::Error)]
 enum TimeoutStoreError<E> {
-    /// The store returned an error.
-    #[error("store operation failed")]
-    Store(#[source] E),
     /// The timeout passed before the store responded.
     #[error("store operation timed out after {0:?}")]
     Elapsed(Duration),
+    /// The store returned an error.
+    #[error("store operation failed")]
+    Store(#[source] E),
 }
 
 impl<S: IdempotencyStore> TimeoutStore<S> {
@@ -833,7 +828,7 @@ impl<S: IdempotencyStore> TimeoutStore<S> {
         &self,
         call: impl Future<Output = Result<T, S::Error>> + Send,
     ) -> Result<T, TimeoutStoreError<S::Error>> {
-        match tokio::time::timeout(self.timeout, call).await {
+        match time::timeout(self.timeout, call).await {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(source)) => Err(TimeoutStoreError::Store(source)),
             Err(_elapsed) => Err(TimeoutStoreError::Elapsed(self.timeout)),
@@ -931,29 +926,17 @@ fn is_connection_option(headers: &HeaderMap, name: &HeaderName) -> bool {
         .any(|option| option.trim().eq_ignore_ascii_case(name.as_str()))
 }
 
-/// The result of buffering a request body with a size cap.
-enum Buffered {
-    /// The body fit within the cap.
-    Bytes(Bytes),
-    /// The body exceeded the cap and was not buffered.
-    TooLarge,
-}
-
 /// Collects the body into memory, up to the given number of bytes.
 ///
 /// # Errors
 ///
-/// Returns an error if the body itself fails.
-async fn buffer<B>(body: B, max: usize) -> Result<Buffered, BoxError>
+/// Returns an error if the body fails or exceeds the cap.
+async fn buffer<B>(body: B, max: usize) -> Result<Bytes, BoxError>
 where
-    B: http_body::Body,
+    B: Body,
     B::Error: Into<BoxError>,
 {
-    match Limited::new(body, max).collect().await {
-        Ok(collected) => Ok(Buffered::Bytes(collected.to_bytes())),
-        Err(error) if is_length_limit(&*error) => Ok(Buffered::TooLarge),
-        Err(error) => Err(error),
-    }
+    Ok(Limited::new(body, max).collect().await?.to_bytes())
 }
 
 /// Returns `true` if the error or one of its sources is a length limit.
@@ -981,15 +964,12 @@ mod tests {
 
     #[tokio::test]
     async fn buffer_accepts_a_body_at_the_cap_and_rejects_a_larger_one() {
-        let Ok(Buffered::Bytes(bytes)) = buffer(Full::new(Bytes::from_static(b"12345")), 5).await
-        else {
-            panic!("a body at the cap must buffer");
-        };
+        let bytes = buffer(Full::new(Bytes::from_static(b"12345")), 5)
+            .await
+            .expect("a body at the cap must buffer");
         assert_eq!(bytes.len(), 5);
-        assert!(matches!(
-            buffer(Full::new(Bytes::from_static(b"123456")), 5).await,
-            Ok(Buffered::TooLarge)
-        ));
+        let larger = buffer(Full::new(Bytes::from_static(b"123456")), 5).await;
+        assert!(larger.is_err_and(|error| is_length_limit(&*error)));
     }
 }
 
@@ -1216,6 +1196,13 @@ mod service_tests {
         MemoryStore::builder().try_build().expect("memory store")
     }
 
+    /// Wraps the handler in a layer with the default settings and a single client.
+    fn wrapped(handler: &Handler) -> IdempotencyService<MemoryStore, Handler> {
+        IdempotencyLayer::new(store())
+            .without_principal()
+            .layer(handler.clone())
+    }
+
     fn text(status: StatusCode, body: &'static str) -> Response<TestBody> {
         let mut response = Response::new(TestBody::from(body));
         *response.status_mut() = status;
@@ -1260,9 +1247,7 @@ mod service_tests {
     #[tokio::test]
     async fn request_without_key_is_forwarded_untouched() {
         let handler = Handler::echoing();
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
 
         let Ok(response) = service.oneshot(post(None, "payload")).await;
 
@@ -1290,9 +1275,7 @@ mod service_tests {
     #[tokio::test]
     async fn request_with_two_keys_is_rejected() {
         let handler = Handler::answering(StatusCode::OK, "done");
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
         let request = Request::post("/credentials")
             .header(DEFAULT_HEADER, KEY)
             .header(DEFAULT_HEADER, "another-key")
@@ -1308,9 +1291,7 @@ mod service_tests {
     #[tokio::test]
     async fn safe_method_ignores_key() {
         let handler = Handler::answering(StatusCode::OK, "listed");
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
         let request = || {
             Request::get("/credentials")
                 .header(DEFAULT_HEADER, KEY)
@@ -1329,9 +1310,7 @@ mod service_tests {
     #[tokio::test]
     async fn malformed_key_is_rejected_before_handler_runs() {
         let handler = Handler::answering(StatusCode::OK, "done");
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
 
         let Ok(response) = service.oneshot(post(Some("bad/key"), "{}")).await;
 
@@ -1389,9 +1368,7 @@ mod service_tests {
     #[tokio::test]
     async fn request_with_key_reaches_handler_with_body_intact() {
         let handler = Handler::echoing();
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
 
         let Ok(response) = service.oneshot(post(Some(KEY), "payload")).await;
 
@@ -1418,9 +1395,7 @@ mod service_tests {
     #[tokio::test]
     async fn request_body_failure_is_client_error() {
         let handler = Handler::echoing();
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
         let request = Request::post("/credentials")
             .header(DEFAULT_HEADER, KEY)
             .body(TestBody::Failing)
@@ -1438,9 +1413,7 @@ mod service_tests {
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let handler = Handler::gated(&started, &release);
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
 
         let first = tokio::spawn(service.clone().oneshot(post(Some(KEY), "{}")));
         started.notified().await;
@@ -1500,9 +1473,7 @@ mod service_tests {
     #[tokio::test]
     async fn key_reused_with_different_body_is_rejected() {
         let handler = Handler::answering(StatusCode::CREATED, "issued");
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
 
         let Ok(_first) = service
             .clone()
@@ -1518,9 +1489,7 @@ mod service_tests {
     #[tokio::test]
     async fn failed_response_is_cached_and_replayed() {
         let handler = Handler::answering(StatusCode::INTERNAL_SERVER_ERROR, "signer down");
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
 
         let Ok(first) = service.clone().oneshot(post(Some(KEY), "{}")).await;
         let Ok(second) = service.oneshot(post(Some(KEY), "{}")).await;
@@ -1541,9 +1510,7 @@ mod service_tests {
                 .body(TestBody::from("invalid offer"))
                 .expect("valid response")
         });
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
 
         let Ok(first) = service.clone().oneshot(post(Some(KEY), "{}")).await;
         let Ok(second) = service.oneshot(post(Some(KEY), "{}")).await;
@@ -1557,9 +1524,7 @@ mod service_tests {
     #[tokio::test]
     async fn unauthorized_response_frees_key() {
         let handler = Handler::answering(StatusCode::UNAUTHORIZED, "token expired");
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
 
         let Ok(first) = service.clone().oneshot(post(Some(KEY), "{}")).await;
         let Ok(second) = service.oneshot(post(Some(KEY), "{}")).await;
@@ -1578,9 +1543,7 @@ mod service_tests {
                 .body(TestBody::from("done"))
                 .expect("valid response")
         });
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
 
         let Ok(first) = service.clone().oneshot(post(Some(KEY), "{}")).await;
         let Ok(second) = service.oneshot(post(Some(KEY), "{}")).await;
@@ -1599,9 +1562,7 @@ mod service_tests {
                 .body(TestBody::from("done"))
                 .expect("valid response")
         });
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
 
         let Ok(_first) = service.clone().oneshot(post(Some(KEY), "{}")).await;
         let Ok(second) = service.oneshot(post(Some(KEY), "{}")).await;
@@ -1631,9 +1592,7 @@ mod service_tests {
     #[tokio::test]
     async fn response_body_failure_is_server_error_and_settles_key() {
         let handler = Handler::new(|_| async { Response::new(TestBody::Failing) });
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
 
         let Ok(first) = service.clone().oneshot(post(Some(KEY), "{}")).await;
         let Ok(second) = service.oneshot(post(Some(KEY), "{}")).await;
@@ -1650,9 +1609,7 @@ mod service_tests {
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let handler = Handler::gated(&started, &release);
-        let service = IdempotencyLayer::new(store())
-            .without_principal()
-            .layer(handler.clone());
+        let service = wrapped(&handler);
 
         let client = tokio::spawn(service.clone().oneshot(post(Some(KEY), "{}")));
         started.notified().await;
@@ -1840,6 +1797,42 @@ mod service_tests {
         let Ok(response) = service.oneshot(post(Some(KEY), "{}")).await;
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn handler_panic_reaches_client_task() {
+        async fn panicking(_request: Request<IdempotencyBody<TestBody>>) -> Response<TestBody> {
+            panic::panic_any("signer down")
+        }
+        let service = wrapped(&Handler::new(panicking));
+
+        let error = tokio::spawn(service.oneshot(post(Some(KEY), "{}")))
+            .await
+            .expect_err("the panic is resumed");
+
+        assert!(error.is_panic());
+    }
+
+    #[test]
+    fn runtime_shutdown_is_unavailable() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+        };
+        let stopped = runtime();
+        let response = {
+            let _entered = stopped.enter();
+            wrapped(&Handler::answering(StatusCode::OK, "done")).call(post(Some(KEY), "{}"))
+        };
+        drop(stopped);
+
+        let Ok(response) = runtime().block_on(response);
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(rejection(&response), Some("shutdown"));
+        assert_eq!(retry_after(&response), Some(&b"5"[..]));
     }
 
     #[tokio::test]

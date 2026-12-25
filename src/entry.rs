@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 
 use crate::Fingerprint;
 use crate::Metadata;
+use crate::error::BoxError;
 
 /// An idempotency entry, parameterised by [`Processing`] or [`Completed`].
 #[derive(Debug, Clone)]
@@ -119,7 +120,7 @@ impl fmt::Debug for CachedResponse {
 /// response body, which lets a side effect return its own type.
 pub trait Cacheable: Sized {
     /// The error when converting to or from a cached response.
-    type Error: Into<Box<dyn std::error::Error + Send + Sync>>;
+    type Error: Into<BoxError>;
 
     /// Builds the response to cache.
     ///

@@ -20,6 +20,7 @@ use crate::OwnedClaimGuard;
 use crate::entry::ExistingEntry;
 use crate::entry::IdempotencyEntry;
 use crate::entry::ReplayOutcome;
+use crate::error::BoxError;
 use crate::fencing_token::FencingToken;
 use crate::fencing_token::Rejection;
 use crate::fingerprint::DefaultFingerprintStrategy;
@@ -613,10 +614,10 @@ pub enum ExecutionError<StoreError, SideEffectError> {
     },
     /// A cached response is unreadable as the type the retry expects. The side effect did not run.
     #[error("cached response could not be decoded")]
-    Decode(#[source] Box<dyn std::error::Error + Send + Sync>),
+    Decode(#[source] BoxError),
     /// The side effect ran, and its response is not cached.
     #[error("response could not be encoded after the side effect ran")]
-    Encode(#[source] Box<dyn std::error::Error + Send + Sync>),
+    Encode(#[source] BoxError),
     /// The side effect returned an error.
     #[error("side effect failed")]
     SideEffect(#[source] SideEffectError),

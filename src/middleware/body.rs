@@ -12,7 +12,7 @@ use http_body::SizeHint;
 use http_body_util::Either;
 use http_body_util::Full;
 
-use super::layer::BoxError;
+use crate::error::BoxError;
 
 pin_project_lite::pin_project! {
     /// A body the layer passed on as it came, or one it buffered.

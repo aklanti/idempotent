@@ -1,5 +1,8 @@
 //! Errors from validating an idempotency key, a principal, or a scope.
 
+/// A boxed error.
+pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
 /// The error returned by fallible idempotency operations.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

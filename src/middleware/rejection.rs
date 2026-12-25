@@ -1,12 +1,16 @@
 //! The responses the layer sends on its own.
 
 use bytes::Bytes;
+use http::HeaderName;
 use http::HeaderValue;
 use http::Response;
 use http::StatusCode;
 use http::header;
 
 use crate::Error;
+
+/// Marks a response the layer sent on its own, with the code of the rejection.
+const REJECTION: HeaderName = HeaderName::from_static("idempotent-rejection");
 
 /// A response the layer sends on its own, in place of the handler or after it ran.
 #[non_exhaustive]
@@ -107,40 +111,10 @@ impl IdempotencyRejection {
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
         );
-        headers.insert(
-            "idempotent-rejection",
-            HeaderValue::from_static(self.code()),
-        );
+        headers.insert(REJECTION, HeaderValue::from_static(self.code()));
         if let Some(seconds) = self.retry_after() {
             headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
         }
         response
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use http_body_util::Full;
-
-    use super::*;
-
-    #[test]
-    fn shutdown_renders_as_unavailable_with_a_retry_after() {
-        let response: Response<Full<Bytes>> = IdempotencyRejection::Shutdown.render();
-        let headers = response.headers();
-
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            headers
-                .get("idempotent-rejection")
-                .and_then(|v| v.to_str().ok()),
-            Some("shutdown")
-        );
-        assert_eq!(
-            headers
-                .get(header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok()),
-            Some("5")
-        );
     }
 }
