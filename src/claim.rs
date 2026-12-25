@@ -91,7 +91,7 @@ impl<'store, S: IdempotencyStore> ClaimBuilder<'store, S, NoFingerprint> {
     }
 
     /// Uses a fingerprint computed elsewhere.
-    pub fn with_fingerprint(
+    pub const fn with_fingerprint(
         self,
         fingerprint: Fingerprint,
     ) -> ClaimBuilder<'store, S, WithFingerprint> {
@@ -1170,7 +1170,7 @@ mod json_tests {
         MemoryStore::builder().try_build().expect("memory store")
     }
 
-    fn signed(value: Issued) -> Result<Issued, SignerDown> {
+    const fn signed(value: Issued) -> Result<Issued, SignerDown> {
         Ok(value)
     }
 

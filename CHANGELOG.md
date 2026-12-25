@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Give `Error::KeyTooLong` the fields `len` and `max`; under a principal they are the client key's own length and its limit of 222
 - Rename the middleware's span to `IdempotencyService::call` and its `http.method` field to `http.request.method`, and record the rejection's code as the `outcome` of a rejected request
 - Take a hook that returns any `AsRef<str>` in `IdempotencyLayer::principal`, which adds a second type parameter
+- Stop the store for every clone on `MemoryStore::close`, which waited for the last clone to drop, or returned early on a second call
+- Cap `MemoryStore` at 100,000 entries, where it grew without bound; `MemoryStoreBuilder::max_entries` sets the cap, and a new key at the cap is rejected with `MemoryStoreError::Full`
 - Replace `IdempotencyLayer::tracker` with `drain`, a future that completes once every request with a key has finished
 - Wrap a service with any request and response body that has `Bytes` data, where both had to implement `From<Bytes>`; the wrapped service receives `Request<IdempotencyBody<_>>` and the layer returns `Response<IdempotencyBody<_>>`
 
@@ -52,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stop storing the response headers that the `connection` header lists
 - Clone the wrapped service only for a request with a key, where every request paid for a clone
 - Depend on `axum-core`, `tower-layer` and `tower-service` in place of `axum` and `tower`
+- Accept any buffer and sweep interval in `MemoryStoreBuilder`, where a large one panicked
 - Accept any cap in `IdempotencyLayer::max_in_flight`, where one over the semaphore's maximum panicked
 - Complete the key with a 409, `IdempotencyRejection::ResponseNotCached`, for a response that is streaming, over the cap or fails to read, where the claim lapsed and a later retry ran the handler again
 

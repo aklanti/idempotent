@@ -278,7 +278,7 @@ The layer does not wrap a service until you say where principals come from. `pri
 - **middleware:** `IdempotencyLayer`, a Tower layer for HTTP services
 - **axum:** `IdempotencyRejection` as a response and `IdempotencyKey` as an extractor
 - **json:** `json()` on the claim builders and `Json`, which cache a side effect's value as JSON and return it to retries
-- **memory:** the in-memory store, for development or a single process
+- **memory:** the in-memory store, for development or a single process, capped at 100,000 entries unless `max_entries` says otherwise
 - **valkey:** the Valkey/Redis store, using Lua scripts for atomic operations
 - **tracing:** instruments store operations with [`tracing`][url-tracing] spans and events
 - **serde:** derives [`Serialize`][url-serde-serialize] and [`Deserialize`][url-serde-deserialize] on `IdempotencyEntry`, `CachedResponse`, `Metadata`, `Fingerprint`, and `FencingToken`

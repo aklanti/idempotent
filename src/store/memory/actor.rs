@@ -2,9 +2,11 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::InsertResult;
+use super::MemoryStoreError;
 use super::command::Command;
 use crate::FencedOutcome;
 use crate::entry::Completed;
@@ -26,7 +28,16 @@ impl MemoryStoreActor {
         Self::default()
     }
 
-    pub async fn run(mut self, mut rx: mpsc::Receiver<Command>, sweep_interval: Duration) {
+    /// Runs commands until the store is closed or its last handle drops.
+    ///
+    /// The watch sender drops when the task ends, which tells every waiting `close`.
+    pub async fn run(
+        mut self,
+        mut rx: mpsc::Receiver<Command>,
+        sweep_interval: Duration,
+        max_entries: usize,
+        _running: watch::Sender<()>,
+    ) {
         let mut interval = tokio::time::interval(sweep_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -37,8 +48,14 @@ impl MemoryStoreActor {
                         Command::TryInsert {
                          key, entry, reply,
                         } => {
-                            let unreceived = reply.send(self.try_insert(key.clone(), entry));
-                            if let Err(InsertResult::Claimed { fencing_token }) = unreceived {
+                            let full = self.entries.len() >= max_entries;
+                            let result = if full && !self.entries.contains_key(&key) {
+                                Err(MemoryStoreError::Full)
+                            } else {
+                                Ok(self.try_insert(key.clone(), entry))
+                            };
+                            let unreceived = reply.send(result);
+                            if let Err(Ok(InsertResult::Claimed { fencing_token })) = unreceived {
                                 let _ = self.remove(&key, fencing_token);
                             }
                         },
@@ -65,6 +82,7 @@ impl MemoryStoreActor {
                         Command::Len{reply} => {
                             let _ = reply.send(self.entries.len());
                         }
+                        Command::Close => rx.close(),
                   }
               },
                _ = interval.tick() => self.sweep()

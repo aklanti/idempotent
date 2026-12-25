@@ -1,14 +1,13 @@
 //! In-memory idempotency store.
 
 use std::fmt;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
 
 use super::IdempotencyStore;
 use super::InsertResult;
@@ -28,13 +27,16 @@ use self::command::Command;
 #[doc(inline)]
 pub use self::error::MemoryStoreError;
 
+/// The longest sweep interval, thirty years. A longer one overflows the clock.
+const MAX_SWEEP_INTERVAL: Duration = Duration::from_hours(30 * 365 * 24);
+
 /// An in-memory [`IdempotencyStore`].
 ///
 /// Entries are automatically swept at the configured interval.
 #[derive(Clone)]
 pub struct MemoryStore {
     tx: mpsc::Sender<Command>,
-    task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    stopped: watch::Receiver<()>,
 }
 
 impl MemoryStore {
@@ -43,25 +45,27 @@ impl MemoryStore {
         !self.tx.is_closed()
     }
 
-    /// Drops this handle's sender and waits for the background task to stop.
+    /// Stops the store and waits until its background task has ended.
     ///
-    /// The task stops once the last sender drops, so other clones keep it alive.
-    pub async fn close(self) {
-        let Self { tx, task } = self;
-        drop(tx);
-        let handle = match task.lock() {
-            Ok(mut slot) => slot.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
-        };
-        if let Some(handle) = handle {
-            let outcome = handle.await;
-            #[cfg(feature = "tracing")]
-            if let Err(error) = outcome {
-                tracing::error!(%error, "memory store background task panicked");
-            }
-            #[cfg(not(feature = "tracing"))]
-            let _ = outcome;
-        }
+    /// Queued commands still run. Every clone stops with the store, and a later call on one
+    /// returns [`MemoryStoreError::TaskStopped`].
+    pub async fn close(mut self) {
+        let _ = self.tx.send(Command::Close).await;
+        // The task sends no value, and the wait ends when it drops the sender.
+        let _ = self.stopped.changed().await;
+    }
+
+    /// Sends a command and waits for its reply.
+    async fn request<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<T>) -> Command,
+    ) -> Result<T, MemoryStoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(command(reply))
+            .await
+            .map_err(|_| MemoryStoreError::TaskStopped)?;
+        rx.await.map_err(|_| MemoryStoreError::TaskStopped)
     }
 
     /// Starts building a store with default settings.
@@ -69,6 +73,7 @@ impl MemoryStore {
         MemoryStoreBuilder {
             buffer: 64,
             sweep_interval: Duration::from_secs(60),
+            max_entries: 100_000,
             runtime: None,
         }
     }
@@ -79,13 +84,7 @@ impl MemoryStore {
     ///
     /// Returns an error if the background task has stopped.
     pub async fn len(&self) -> Result<usize, MemoryStoreError> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(Command::Len { reply })
-            .await
-            .map_err(|_| MemoryStoreError::TaskStopped)?;
-
-        rx.await.map_err(|_| MemoryStoreError::TaskStopped)
+        self.request(|reply| Command::Len { reply }).await
     }
 
     /// Returns `true` when the store has no entries.
@@ -121,17 +120,12 @@ impl IdempotencyStore for MemoryStore {
         key: &IdempotencyKey,
         entry: IdempotencyEntry<Processing>,
     ) -> Result<InsertResult, Self::Error> {
-        let (reply, rx) = oneshot::channel();
-        let cmd = Command::TryInsert {
+        self.request(|reply| Command::TryInsert {
             key: key.clone(),
             entry,
             reply,
-        };
-        self.tx
-            .send(cmd)
-            .await
-            .map_err(|_| MemoryStoreError::TaskStopped)?;
-        rx.await.map_err(|_| MemoryStoreError::TaskStopped)
+        })
+        .await?
     }
 
     #[cfg_attr(
@@ -149,19 +143,13 @@ impl IdempotencyStore for MemoryStore {
         entry: IdempotencyEntry<Completed>,
         fencing_token: FencingToken,
     ) -> Result<FencedOutcome, Self::Error> {
-        let (reply, rx) = oneshot::channel();
-        let cmd = Command::Complete {
+        self.request(|reply| Command::Complete {
             key: key.clone(),
             entry,
             fencing_token,
             reply,
-        };
-
-        self.tx
-            .send(cmd)
-            .await
-            .map_err(|_| MemoryStoreError::TaskStopped)?;
-        rx.await.map_err(|_| MemoryStoreError::TaskStopped)
+        })
+        .await
     }
 
     #[cfg_attr(
@@ -173,17 +161,12 @@ impl IdempotencyStore for MemoryStore {
         key: &IdempotencyKey,
         fencing_token: FencingToken,
     ) -> Result<FencedOutcome, Self::Error> {
-        let (reply, rx) = oneshot::channel();
-        let cmd = Command::Remove {
+        self.request(|reply| Command::Remove {
             key: key.clone(),
             fencing_token,
             reply,
-        };
-        self.tx
-            .send(cmd)
-            .await
-            .map_err(|_| MemoryStoreError::TaskStopped)?;
-        rx.await.map_err(|_| MemoryStoreError::TaskStopped)
+        })
+        .await
     }
 
     #[cfg_attr(
@@ -196,19 +179,13 @@ impl IdempotencyStore for MemoryStore {
         fencing_token: FencingToken,
         ttl: Duration,
     ) -> Result<FencedOutcome, Self::Error> {
-        let (reply, rx) = oneshot::channel();
-        let cmd = Command::Touch {
+        self.request(|reply| Command::Touch {
             key: key.clone(),
             fencing_token,
             ttl,
             reply,
-        };
-
-        self.tx
-            .send(cmd)
-            .await
-            .map_err(|_| MemoryStoreError::TaskStopped)?;
-        rx.await.map_err(|_| MemoryStoreError::TaskStopped)
+        })
+        .await
     }
 
     #[cfg_attr(
@@ -221,16 +198,11 @@ impl IdempotencyStore for MemoryStore {
         )
     )]
     async fn purge(&self, key: &IdempotencyKey) -> Result<(), Self::Error> {
-        let (reply, rx) = oneshot::channel();
-        let cmd = Command::Purge {
+        self.request(|reply| Command::Purge {
             key: key.clone(),
             reply,
-        };
-        self.tx
-            .send(cmd)
-            .await
-            .map_err(|_| MemoryStoreError::TaskStopped)?;
-        rx.await.map_err(|_| MemoryStoreError::TaskStopped)
+        })
+        .await
     }
 }
 
@@ -240,6 +212,7 @@ impl IdempotencyStore for MemoryStore {
 pub struct MemoryStoreBuilder {
     buffer: usize,
     sweep_interval: Duration,
+    max_entries: usize,
     runtime: Option<Handle>,
 }
 
@@ -253,6 +226,16 @@ impl MemoryStoreBuilder {
     /// Sets how often expired entries are swept.
     pub const fn sweep_interval(mut self, interval: Duration) -> Self {
         self.sweep_interval = interval;
+        self
+    }
+
+    /// Caps the number of entries, one hundred thousand by default.
+    ///
+    /// A new key is rejected with [`MemoryStoreError::Full`] while the store is at the cap.
+    /// Expired entries count until the next sweep. The cap does not bound the size of a
+    /// response.
+    pub const fn max_entries(mut self, max: usize) -> Self {
+        self.max_entries = max;
         self
     }
 
@@ -279,12 +262,11 @@ impl MemoryStoreBuilder {
             Some(handle) => handle,
             None => Handle::try_current().map_err(|_| MemoryStoreError::NoRuntime)?,
         };
-        let (tx, rx) = mpsc::channel(self.buffer);
-        let task = handle.spawn(MemoryStoreActor::new().run(rx, self.sweep_interval));
-        Ok(MemoryStore {
-            tx,
-            task: Arc::new(Mutex::new(Some(task))),
-        })
+        let (tx, rx) = mpsc::channel(self.buffer.min(Semaphore::MAX_PERMITS));
+        let (running, stopped) = watch::channel(());
+        let sweep_interval = self.sweep_interval.min(MAX_SWEEP_INTERVAL);
+        handle.spawn(MemoryStoreActor::new().run(rx, sweep_interval, self.max_entries, running));
+        Ok(MemoryStore { tx, stopped })
     }
 }
 
@@ -668,6 +650,54 @@ mod tests {
         runtime.shutdown_background();
         expect_that!(store.is_healthy(), eq(false));
         expect_that!(store.len().await, err(pat!(MemoryStoreError::TaskStopped)));
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn close_stops_store_with_live_clone() {
+        let store = MemoryStore::builder().try_build().expect("build");
+        let clone = store.clone();
+
+        tokio::time::timeout(Duration::from_secs(5), store.close())
+            .await
+            .expect("the store stops");
+
+        expect_that!(clone.len().await, err(pat!(MemoryStoreError::TaskStopped)));
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn full_store_rejects_new_key() {
+        let store = MemoryStore::builder()
+            .max_entries(1)
+            .try_build()
+            .expect("build");
+        let fingerprint = DefaultFingerprintStrategy.compute("/submit", &[]);
+        let entry = IdempotencyEntry::new(fingerprint, TTL);
+        let first = IdempotencyKey::try_new("achebe").expect("valid key");
+        let second = IdempotencyKey::try_new("soyinka").expect("valid key");
+        let _ = store
+            .try_insert(&first, entry.clone())
+            .await
+            .expect("claim");
+
+        let rejected = store.try_insert(&second, entry.clone()).await;
+        let retried = store.try_insert(&first, entry).await;
+
+        expect_that!(rejected, err(pat!(MemoryStoreError::Full)));
+        expect_that!(retried, ok(pat!(InsertResult::Exists(_))));
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn store_runs_with_largest_settings() {
+        let store = MemoryStore::builder()
+            .buffer(usize::MAX)
+            .sweep_interval(Duration::MAX)
+            .try_build()
+            .expect("build");
+
+        expect_that!(store.len().await, ok(eq(&0)));
     }
 
     #[gtest]

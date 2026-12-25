@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 
+use super::MemoryStoreError;
 use crate::IdempotencyEntry;
 use crate::IdempotencyKey;
 use crate::InsertResult;
@@ -16,7 +17,7 @@ pub enum Command {
     TryInsert {
         key: IdempotencyKey,
         entry: IdempotencyEntry<Processing>,
-        reply: oneshot::Sender<InsertResult>,
+        reply: oneshot::Sender<Result<InsertResult, MemoryStoreError>>,
     },
 
     Complete {
@@ -48,4 +49,7 @@ pub enum Command {
     Len {
         reply: oneshot::Sender<usize>,
     },
+
+    /// A request to stop once the queued commands have run.
+    Close,
 }
