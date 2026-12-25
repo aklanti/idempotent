@@ -20,11 +20,11 @@ pub enum Error {
     #[error("idempotency key exceeds 255 bytes (got {0})")]
     KeyTooLong(usize),
 
-    /// The key contains a control character or a reserved separator.
-    #[error("idempotency key contains a control character or a reserved separator (':' or '/')")]
+    /// The key is not visible ASCII, or contains a reserved separator.
+    #[error("idempotency key must be visible ASCII without a reserved separator (':' or '/')")]
     InvalidKey,
 
-    /// A scope segment contains a control character or a reserved separator.
-    #[error("scope segment contains a control character or a reserved separator (':' or '/')")]
+    /// A scope segment is not visible ASCII, or contains a reserved separator.
+    #[error("scope segment must be visible ASCII without a reserved separator (':' or '/')")]
     InvalidScope,
 }

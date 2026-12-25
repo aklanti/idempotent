@@ -1,11 +1,13 @@
 //! Idempotency key type.
 
+use std::borrow::Borrow;
 use std::fmt;
+use std::str::FromStr;
 
 use crate::Error;
 
 /// A validated idempotency key.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IdempotencyKey(String);
 
 impl IdempotencyKey {
@@ -27,36 +29,45 @@ impl IdempotencyKey {
     ///
     /// # Errors
     ///
-    /// Returns an error if the key is empty, exceeds 255 bytes, or contains a control character
-    /// or a reserved separator (`:` or `/`).
+    /// Returns an error if the key is empty, exceeds 255 bytes, or is not visible ASCII without
+    /// a reserved separator (`:` or `/`).
     ///
     /// # Examples
     ///
     /// ```
     /// # use idempotent::IdempotencyKey;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let key = IdempotencyKey::new("xxxx")?;
+    /// let key = IdempotencyKey::try_new("xxxx")?;
     /// assert_eq!(key.as_str(), "xxxx");
-    /// let result = IdempotencyKey::new("x".repeat(256));
+    /// let result = IdempotencyKey::try_new("x".repeat(256));
     /// assert!(result.is_err());
     /// # Ok(())
     /// # }
     /// ```
-    pub fn new(value: impl Into<String>) -> Result<Self, Error> {
+    pub fn try_new(value: impl Into<String>) -> Result<Self, Error> {
         let value = value.into();
+        Self::validate(&value)?;
+        Ok(Self(value))
+    }
 
+    /// Creates a key from a UUID, in its hyphenated form.
+    #[cfg(feature = "uuid")]
+    pub fn from_uuid(uuid: uuid::Uuid) -> Self {
+        Self(uuid.into())
+    }
+
+    /// Validates the length and the character set of a key.
+    fn validate(value: &str) -> Result<(), Error> {
         if value.is_empty() {
             return Err(Error::EmptyKey);
         }
         if value.len() > Self::MAX_LEN {
             return Err(Error::KeyTooLong(value.len()));
         }
-
         if value.chars().any(Self::is_reserved) {
             return Err(Error::InvalidKey);
         }
-
-        Ok(Self(value))
+        Ok(())
     }
 
     /// Returns the idempotency key as a string slice.
@@ -68,9 +79,11 @@ impl IdempotencyKey {
     ///
     /// Two principals sending the same key never share an entry.
     ///
-    /// The principal is hashed, so any identity works, a DID included, and it never appears in
-    /// the store. Take it from authentication, never from the request's own claims. The hash takes
-    /// 33 of the 255 bytes, which leaves the key 222.
+    /// The principal is stored as an unkeyed SHA-256 hash, which also appears in the store's
+    /// spans. Someone who can guess the principal can confirm it from the hash. For a phone
+    /// number, an e-mail address or a sequential id, pass a keyed hash (HMAC) of it. Take the
+    /// principal from authentication, never from the request's own claims. The hash takes 33 of
+    /// the 255 bytes, which leaves the key 222.
     ///
     /// # Errors
     ///
@@ -97,7 +110,7 @@ impl IdempotencyKey {
         if principal.is_empty() {
             return Err(Error::EmptyPrincipal);
         }
-        let Self(value) = Self::new(value)?;
+        let Self(value) = Self::try_new(value)?;
         let len = Self::PRINCIPAL_LEN + 1 + value.len();
         if len > Self::MAX_LEN {
             return Err(Error::KeyTooLong(len));
@@ -164,7 +177,7 @@ impl IdempotencyKey {
 
     /// Returns `true` if the character may not appear in a key or a service-name prefix.
     pub(crate) const fn is_reserved(c: char) -> bool {
-        c.is_ascii_control() || c == Self::PREFIX_SEPARATOR || c == Self::SCOPE_SEPARATOR
+        !c.is_ascii_graphic() || c == Self::PREFIX_SEPARATOR || c == Self::SCOPE_SEPARATOR
     }
 }
 
@@ -185,28 +198,54 @@ fn leading_bits(digest: &[u8]) -> u128 {
 
 /// Reads the key from a header.
 ///
-/// A value that is not visible ASCII is an invalid key, as is one that fails
-/// [`IdempotencyKey::new`].
+/// A value that fails [`IdempotencyKey::try_new`] is an invalid key.
 #[cfg(feature = "middleware")]
 impl TryFrom<&http::HeaderValue> for IdempotencyKey {
     type Error = Error;
 
     fn try_from(value: &http::HeaderValue) -> Result<Self, Error> {
-        let value = value.to_str().map_err(|_| Error::InvalidKey)?;
-        Self::new(value)
+        value.to_str().map_err(|_| Error::InvalidKey)?.parse()
+    }
+}
+
+impl FromStr for IdempotencyKey {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Error> {
+        Self::validate(value)?;
+        Ok(Self(value.to_owned()))
+    }
+}
+
+impl TryFrom<String> for IdempotencyKey {
+    type Error = Error;
+
+    fn try_from(value: String) -> Result<Self, Error> {
+        Self::try_new(value)
+    }
+}
+
+impl AsRef<str> for IdempotencyKey {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for IdempotencyKey {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<IdempotencyKey> for String {
+    fn from(key: IdempotencyKey) -> Self {
+        key.0
     }
 }
 
 impl fmt::Display for IdempotencyKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
-    }
-}
-
-#[cfg(feature = "uuid")]
-impl Default for IdempotencyKey {
-    fn default() -> Self {
-        Self(uuid::Uuid::new_v4().into())
     }
 }
 
@@ -223,31 +262,44 @@ mod tests {
 
     #[gtest]
     fn empty_key_is_rejected() {
-        let result = IdempotencyKey::new("");
+        let result = IdempotencyKey::try_new("");
         expect_that!(result, err(pat!(Error::EmptyKey)));
     }
 
     #[gtest]
     fn key_exceeding_max_len_rejected() {
-        let result = IdempotencyKey::new("x".repeat(u16::MAX as usize));
+        let result = IdempotencyKey::try_new("x".repeat(u16::MAX as usize));
         expect_that!(result, err(pat!(Error::KeyTooLong(anything()))));
     }
 
     #[gtest]
     fn key_with_reserved_character_is_rejected() {
         expect_that!(
-            IdempotencyKey::new("tenant:key"),
+            IdempotencyKey::try_new("tenant:key"),
             err(pat!(Error::InvalidKey))
         );
         expect_that!(
-            IdempotencyKey::new("offer/8f21"),
+            IdempotencyKey::try_new("offer/8f21"),
             err(pat!(Error::InvalidKey))
         );
         expect_that!(
-            IdempotencyKey::new("offer\n8f21"),
+            IdempotencyKey::try_new("offer\n8f21"),
             err(pat!(Error::InvalidKey))
         );
-        expect_that!(IdempotencyKey::new("offre-\u{e9}t\u{e9}"), ok(anything()));
+        expect_that!(
+            IdempotencyKey::try_new("offre-\u{e9}t\u{e9}"),
+            err(pat!(Error::InvalidKey))
+        );
+    }
+
+    #[cfg(feature = "uuid")]
+    #[gtest]
+    fn from_uuid_keeps_hyphenated_form() {
+        let uuid = uuid::Uuid::from_u128(0x0190_8f21_7c3a_7b6e_9d4f_2a5c_6e8b_1d37);
+
+        let key = IdempotencyKey::from_uuid(uuid);
+
+        assert_eq!(key.as_str(), "01908f21-7c3a-7b6e-9d4f-2a5c6e8b1d37");
     }
 
     #[cfg(feature = "aws-lc-rs")]
@@ -299,10 +351,10 @@ mod tests {
 
         // Neither a client key nor a step may contain the separator a principal path uses.
         expect_that!(
-            IdempotencyKey::new(format!("{hash}:cred-offer-123")),
+            IdempotencyKey::try_new(format!("{hash}:cred-offer-123")),
             err(pat!(Error::InvalidKey))
         );
-        let plain = IdempotencyKey::new(hash).expect("valid key");
+        let plain = IdempotencyKey::try_new(hash).expect("valid key");
         expect_that!(
             plain.scoped(":cred-offer-123"),
             err(pat!(Error::InvalidScope))

@@ -1258,7 +1258,7 @@ mod service_tests {
         assert_eq!(rejection(&anonymous), Some("missing-principal"));
         assert_eq!(handler.runs(), 2);
 
-        let key = IdempotencyKey::new(KEY).expect("valid key");
+        let key = IdempotencyKey::try_new(KEY).expect("valid key");
         let stored = IdempotencyKey::with_principal("did:web:alice.example", key.as_str())
             .expect("a DID is a principal");
         let fingerprint = DefaultFingerprintStrategy.compute("POST /credentials", b"{}");

@@ -63,7 +63,7 @@ pub trait IdempotencyStore: Send + Sync + 'static {
     /// # #[tokio::main]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let store = MemoryStore::builder().try_build()?;
-    /// let key = IdempotencyKey::new("offer-8f21")?;
+    /// let key = IdempotencyKey::try_new("offer-8f21")?;
     ///
     /// let outcome = store
     ///     .claim_owned(key, Duration::from_secs(30))

@@ -250,7 +250,7 @@ impl<'store, S: IdempotencyStore> JsonClaimBuilder<'store, S> {
 /// # #[tokio::main]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let store = MemoryStore::builder().try_build()?;
-/// let key = IdempotencyKey::new("offer-8f21")?;
+/// let key = IdempotencyKey::try_new("offer-8f21")?;
 ///
 /// // The future owns its store and key and can run on another task.
 /// let outcome = tokio::spawn(
@@ -653,7 +653,7 @@ mod tests {
     #[tokio::test]
     async fn execute_or_replay_reports_fenced_after_lease_expiry() {
         let store = memory_store();
-        let key = IdempotencyKey::new("expired").expect("valid key");
+        let key = IdempotencyKey::try_new("expired").expect("valid key");
 
         let first = store
             .claim(&key, Duration::ZERO)
@@ -690,7 +690,7 @@ mod tests {
     #[tokio::test]
     async fn execute_or_replay_reports_fenced_after_reclaim() {
         let store = memory_store();
-        let key = IdempotencyKey::new("reclaimed").expect("valid key");
+        let key = IdempotencyKey::try_new("reclaimed").expect("valid key");
         let mut reclaimed: Option<ClaimGuard<'_, MemoryStore>> = None;
 
         let first = store
@@ -753,7 +753,7 @@ mod tests {
     #[tokio::test]
     async fn execute_or_replay_reports_winner_response_when_fenced() {
         let store = memory_store();
-        let key = IdempotencyKey::new("overtaken").expect("valid key");
+        let key = IdempotencyKey::try_new("overtaken").expect("valid key");
 
         let late = store
             .claim(&key, Duration::ZERO)
@@ -786,7 +786,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn guard_run_renews_lease() {
         let store = memory_store();
-        let key = IdempotencyKey::new("driven").expect("valid key");
+        let key = IdempotencyKey::try_new("driven").expect("valid key");
         let outcome = store
             .claim(&key, Duration::from_secs(1))
             .keep_alive(Duration::from_secs(60))
@@ -810,7 +810,7 @@ mod tests {
     #[tokio::test]
     async fn execute_or_replay_reports_in_flight() {
         let store = memory_store();
-        let key = IdempotencyKey::new("in-flight").expect("valid key");
+        let key = IdempotencyKey::try_new("in-flight").expect("valid key");
         let held = store
             .claim(&key, PROCESSING_TTL)
             .fingerprint(OPERATION, b"{}")
@@ -835,7 +835,7 @@ mod tests {
     #[tokio::test]
     async fn execute_or_replay_rejects_foreign_body() {
         let store = memory_store();
-        let key = IdempotencyKey::new("reused").expect("valid key");
+        let key = IdempotencyKey::try_new("reused").expect("valid key");
 
         let first = store
             .claim(&key, PROCESSING_TTL)
@@ -859,7 +859,7 @@ mod tests {
     #[tokio::test]
     async fn owned_builder_executes_then_replays() {
         let store = memory_store();
-        let key = IdempotencyKey::new("owned").expect("valid key");
+        let key = IdempotencyKey::try_new("owned").expect("valid key");
 
         let first = store
             .claim_owned(key.clone(), PROCESSING_TTL)
@@ -886,7 +886,7 @@ mod tests {
     #[tokio::test]
     async fn owned_side_effect_error_leaves_the_claim() {
         let store = memory_store();
-        let key = IdempotencyKey::new("failed").expect("valid key");
+        let key = IdempotencyKey::try_new("failed").expect("valid key");
 
         let failed = store
             .claim_owned(key.clone(), PROCESSING_TTL)
@@ -909,7 +909,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cancelled_owned_execution_keeps_claim() {
         let store = memory_store();
-        let key = IdempotencyKey::new("cancelled").expect("valid key");
+        let key = IdempotencyKey::try_new("cancelled").expect("valid key");
 
         let execution = store
             .claim_owned(key.clone(), PROCESSING_TTL)
@@ -937,7 +937,7 @@ mod tests {
     async fn owned_futures_are_send_and_static() {
         fn assert_send_static<T: Send + 'static>(_: T) {}
         let store = memory_store();
-        let key = IdempotencyKey::new("moved").expect("valid key");
+        let key = IdempotencyKey::try_new("moved").expect("valid key");
         assert_send_static(
             store
                 .claim_owned(key.clone(), PROCESSING_TTL)
@@ -965,7 +965,7 @@ mod tests {
             .runtime(runtime.handle().clone())
             .try_build()
             .expect("build memory store");
-        let key = IdempotencyKey::new("lost-store").expect("valid key");
+        let key = IdempotencyKey::try_new("lost-store").expect("valid key");
 
         let failed = store
             .claim(&key, PROCESSING_TTL)
@@ -991,7 +991,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn execute_or_replay_renews_the_lease_while_the_side_effect_runs() {
         let store = memory_store();
-        let key = IdempotencyKey::new("slow").expect("valid key");
+        let key = IdempotencyKey::try_new("slow").expect("valid key");
 
         let first = store
             .claim(&key, Duration::from_secs(1))
@@ -1019,7 +1019,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn renewal_stops_at_the_ceiling() {
         let store = memory_store();
-        let key = IdempotencyKey::new("too-slow").expect("valid key");
+        let key = IdempotencyKey::try_new("too-slow").expect("valid key");
 
         let mut reclaimed: Option<ClaimGuard<'_, MemoryStore>> = None;
 
@@ -1109,7 +1109,7 @@ mod json_tests {
     #[tokio::test]
     async fn json_returns_the_value_then_replays_it() {
         let store = store();
-        let key = IdempotencyKey::new("offer-8f21").expect("valid key");
+        let key = IdempotencyKey::try_new("offer-8f21").expect("valid key");
         let runs = AtomicUsize::new(0);
 
         let first = store
@@ -1147,7 +1147,7 @@ mod json_tests {
     #[tokio::test]
     async fn json_reports_in_flight_and_reuse() {
         let store = store();
-        let key = IdempotencyKey::new("offer-8f21").expect("valid key");
+        let key = IdempotencyKey::try_new("offer-8f21").expect("valid key");
         let held = store
             .claim(&key, PROCESSING_TTL)
             .fingerprint(OPERATION, b"{}")
@@ -1180,7 +1180,7 @@ mod json_tests {
     #[tokio::test]
     async fn owned_json_leaves_the_claim_when_the_side_effect_fails() {
         let store = store();
-        let key = IdempotencyKey::new("offer-8f21").expect("valid key");
+        let key = IdempotencyKey::try_new("offer-8f21").expect("valid key");
 
         let failed: Result<ExecutionOutcome<Issued>, _> = store
             .claim_owned(key.clone(), PROCESSING_TTL)
@@ -1204,7 +1204,7 @@ mod json_tests {
     #[tokio::test]
     async fn json_reports_fenced_when_another_attempt_completed_the_key() {
         let store = store();
-        let key = IdempotencyKey::new("offer-8f21").expect("valid key");
+        let key = IdempotencyKey::try_new("offer-8f21").expect("valid key");
         let late = Issued {
             credential: "late".to_owned(),
         };
@@ -1257,7 +1257,7 @@ mod json_tests {
     #[tokio::test]
     async fn json_reports_fenced_when_another_attempt_holds_the_key() {
         let store = store();
-        let key = IdempotencyKey::new("offer-8f21").expect("valid key");
+        let key = IdempotencyKey::try_new("offer-8f21").expect("valid key");
 
         let lapsed = store
             .claim(&key, Duration::ZERO)
@@ -1285,7 +1285,7 @@ mod json_tests {
     #[tokio::test]
     async fn owned_json_reports_fenced_when_another_attempt_holds_the_key() {
         let store = store();
-        let key = IdempotencyKey::new("offer-8f21").expect("valid key");
+        let key = IdempotencyKey::try_new("offer-8f21").expect("valid key");
 
         let lapsed = store
             .claim_owned(key.clone(), Duration::ZERO)
@@ -1317,7 +1317,7 @@ mod json_tests {
     #[tokio::test(start_paused = true)]
     async fn json_caches_the_value_after_its_claim_lapsed() {
         let store = store();
-        let key = IdempotencyKey::new("offer-8f21").expect("valid key");
+        let key = IdempotencyKey::try_new("offer-8f21").expect("valid key");
         let runs = AtomicUsize::new(0);
 
         // The lease lapses while the side effect runs, and no other attempt takes the key.

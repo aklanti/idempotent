@@ -403,7 +403,7 @@ impl Source {
 impl ValkeyStoreBuilder {
     /// Sets the key prefix (service name).
     ///
-    /// The prefix must not contain a reserved separator (`:` or `/`).
+    /// The prefix must be visible ASCII without a reserved separator (`:` or `/`).
     pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
         self.prefix = Some(prefix.into());
         self
@@ -558,7 +558,7 @@ mod tests {
     async fn complete_and_replay() {
         let (store, _container) = new_store().await;
 
-        let key = IdempotencyKey::new("sankara").expect("valid key");
+        let key = IdempotencyKey::try_new("sankara").expect("valid key");
         let fingerprint = DefaultFingerprintStrategy.compute("/list", &[]);
         let entry = IdempotencyEntry::new(fingerprint, TTL);
         let response = CachedResponse {
@@ -596,7 +596,7 @@ mod tests {
     #[tokio::test]
     async fn token_holds_server_run_id() {
         let (store, _container) = new_store().await;
-        let key = IdempotencyKey::new("sankara").expect("valid key");
+        let key = IdempotencyKey::try_new("sankara").expect("valid key");
         let fingerprint = DefaultFingerprintStrategy.compute("/list", &[]);
 
         let Ok(InsertResult::Claimed { fencing_token }) = store
@@ -609,7 +609,7 @@ mod tests {
         expect_that!(fencing_token.run_id, eq(server_run_id(&store).await));
         expect_that!(fencing_token.sequence, eq(1));
 
-        let other = IdempotencyKey::new("soyinka").expect("valid key");
+        let other = IdempotencyKey::try_new("soyinka").expect("valid key");
         let Ok(InsertResult::Claimed {
             fencing_token: next,
         }) = store
@@ -627,7 +627,7 @@ mod tests {
     async fn token_issued_before_restart_is_rejected_after_it() {
         let container = Valkey::default().start().await.expect("Valkey to start");
         let store = connect(&container).await;
-        let key = IdempotencyKey::new("achebe").expect("valid key");
+        let key = IdempotencyKey::try_new("achebe").expect("valid key");
         let fingerprint = DefaultFingerprintStrategy.compute("/charge", &[]);
 
         let Ok(InsertResult::Claimed {
@@ -691,7 +691,7 @@ mod tests {
     #[tokio::test]
     async fn complete_after_complete_is_rejected() {
         let (store, _container) = new_store().await;
-        let key = IdempotencyKey::new("sankara").expect("valid key");
+        let key = IdempotencyKey::try_new("sankara").expect("valid key");
         let fingerprint = DefaultFingerprintStrategy.compute("/list", &[]);
         let Ok(InsertResult::Claimed { fencing_token }) = store
             .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
@@ -724,7 +724,7 @@ mod tests {
     #[tokio::test]
     async fn foreign_token_after_complete_is_rejected() {
         let (store, _container) = new_store().await;
-        let key = IdempotencyKey::new("sankara").expect("valid key");
+        let key = IdempotencyKey::try_new("sankara").expect("valid key");
         let fingerprint = DefaultFingerprintStrategy.compute("/list", &[]);
         let Ok(InsertResult::Claimed { fencing_token }) = store
             .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
@@ -763,7 +763,7 @@ mod tests {
     #[tokio::test]
     async fn complete_with_foreign_fingerprint_is_rejected() {
         let (store, _container) = new_store().await;
-        let key = IdempotencyKey::new("sankara").expect("valid key");
+        let key = IdempotencyKey::try_new("sankara").expect("valid key");
         let claimed = DefaultFingerprintStrategy.compute("/list", b"original");
         let Ok(InsertResult::Claimed { fencing_token }) = store
             .try_insert(&key, IdempotencyEntry::new(claimed, TTL))
@@ -795,7 +795,7 @@ mod tests {
     #[tokio::test]
     async fn touch_after_complete_is_rejected() {
         let (store, _container) = new_store().await;
-        let key = IdempotencyKey::new("sankara").expect("valid key");
+        let key = IdempotencyKey::try_new("sankara").expect("valid key");
         let fingerprint = DefaultFingerprintStrategy.compute("/list", &[]);
         let Ok(InsertResult::Claimed { fencing_token }) = store
             .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
@@ -822,7 +822,7 @@ mod tests {
     #[tokio::test]
     async fn remove_keeps_completed_entry() {
         let (store, _container) = new_store().await;
-        let key = IdempotencyKey::new("sankara").expect("valid key");
+        let key = IdempotencyKey::try_new("sankara").expect("valid key");
         let fingerprint = DefaultFingerprintStrategy.compute("/list", &[]);
         let Ok(InsertResult::Claimed { fencing_token }) = store
             .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
@@ -855,7 +855,7 @@ mod tests {
     #[tokio::test]
     async fn remove_requires_the_token_and_purge_does_not() {
         let (store, _container) = new_store().await;
-        let key = IdempotencyKey::new("sankara").expect("valid key");
+        let key = IdempotencyKey::try_new("sankara").expect("valid key");
         let fingerprint = DefaultFingerprintStrategy.compute("/list", &[]);
         let Ok(InsertResult::Claimed { fencing_token }) = store
             .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))

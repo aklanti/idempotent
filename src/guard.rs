@@ -433,7 +433,7 @@ mod tests {
         let store = MemoryStore::builder()
             .try_build()
             .expect("build memory store");
-        let key = IdempotencyKey::new("released").expect("valid key");
+        let key = IdempotencyKey::try_new("released").expect("valid key");
         let claim = || {
             store
                 .claim_owned(key.clone(), TTL)
@@ -452,7 +452,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn failed_renewal_is_retried_before_lease_ends() {
-        let key = IdempotencyKey::new("flaky").expect("valid key");
+        let key = IdempotencyKey::try_new("flaky").expect("valid key");
         let start = Instant::now();
         let mut touches = Vec::new();
 

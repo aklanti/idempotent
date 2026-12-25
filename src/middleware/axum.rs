@@ -128,7 +128,7 @@ mod tests {
 
         let Ok(response) = router.oneshot(request).await;
 
-        let key = IdempotencyKey::new("cred-offer-123").expect("valid key");
+        let key = IdempotencyKey::try_new("cred-offer-123").expect("valid key");
         let expected = IdempotencyKey::with_principal("did:web:alice.example", key.as_str())
             .expect("a DID is a principal");
         assert_eq!(&body(response).await[..], expected.as_str().as_bytes());
