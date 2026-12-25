@@ -17,17 +17,6 @@ impl Fingerprint {
     }
 }
 
-#[cfg(feature = "valkey")]
-const _: () = {
-    use redis::RedisWrite;
-    use redis::ToRedisArgs;
-    impl ToRedisArgs for Fingerprint {
-        fn write_redis_args<W: ?Sized + RedisWrite>(&self, out: &mut W) {
-            self.0.write_redis_args(out);
-        }
-    }
-};
-
 /// Encodes a value as fingerprint body bytes.
 ///
 /// # Examples

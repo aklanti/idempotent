@@ -11,11 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Leave the claim in place when an owned claim or its future is dropped, where a dropped one freed the key and a retry could run the side effect twice
 - Replace `OwnedClaimGuard::leave` with `release` on both guards, which frees the key; dropping a guard now does what `leave` did
+- Replace `ValkeyError::Connection` with `Command`, for a command the server rejects, and `Unavailable`, for a server that cannot be reached or does not reply in time
+- Remove the `ToRedisArgs` impl of `Fingerprint`
 
 ### Fixes
 
 - Retry a failed lease renewal before the lease ends, where one failed renewal lost it
 - Stop recording the cached response in a tracing span on every Valkey replay, and leave the metadata and body out of the `Debug` output of `CachedResponse`
+- Connect to a `rediss://` URL with aws-lc-rs, where the build panicked unless the program selected a rustls provider
+- Bound every Valkey command and the build of the store, a wait for a reconnect included, and set TCP keepalive on a connection made from a URL
+- Cap a TTL at thirty years, where a larger one left a claim without an expiry
+
+### Features
+
+- Re-export `redis` from the `valkey` module
 
 ## [3.0.0](https://github.com/aklanti/idempotent/compare/v2.0.0...v3.0.0) - 2026-07-11
 

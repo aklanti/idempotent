@@ -40,7 +40,7 @@ middleware = [
 serde = ["dep:serde", "bytes/serde", "uuid?/serde"]
 tracing = ["dep:tracing"]
 uuid = ["dep:uuid"]
-valkey = ["dep:redis", "dep:postcard", "serde"]
+valkey = ["dep:redis", "dep:postcard", "dep:rustls", "serde"]
 
 [dependencies]
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"], optional = true }
@@ -67,10 +67,19 @@ default-features = false
 features = ["aio", "connection-manager", "tokio-rustls-comp", "script"]
 optional = true
 
+[dependencies.rustls]
+version = "0.23"
+default-features = false
+features = ["aws_lc_rs"]
+optional = true
+
+[package.metadata.cargo-shear]
+ignored = ["rustls"]
+
 [dev-dependencies]
 googletest = "0.14"
-testcontainers = "0.27"
-testcontainers-modules = { version = "0.15", features = ["valkey"] }
+testcontainers = { version = "0.27", default-features = false, features = ["aws-lc-rs"] }
+testcontainers-modules = { version = "0.15", default-features = false, features = ["aws-lc-rs", "valkey"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 
 [lints.clippy]

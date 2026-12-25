@@ -103,10 +103,39 @@ enum WireStatus {
 
 /// The schema version of the wire format.
 ///
-/// The version is bumped when changing [`WireEntry`] fields to
-/// support rolling deploys where old and new nodes coexist.
+/// Bump it when the bytes change. Deploy a decoder that reads both versions first, and drop the
+/// old one once the longest completed TTL has passed.
 #[derive(Debug, Copy, Clone)]
 #[repr(u8)]
 enum WireVersion {
     V1 = 1,
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::Metadata;
+
+    #[test]
+    fn to_bytes_keeps_version_1_layout() {
+        let processing =
+            IdempotencyEntry::new(Fingerprint::new(0x01ab_950a), Duration::from_secs(30));
+        let mut metadata = Metadata::new();
+        metadata.append("content-type", Bytes::from_static(b"text/plain"));
+        let response = CachedResponse::new(201, metadata, Bytes::from_static(b"issued"));
+        let completed = processing
+            .clone()
+            .complete(response, Duration::from_secs(86_400));
+
+        let processing = WireEntry::from(&processing).to_bytes().expect("encode");
+        let completed = WireEntry::from(&completed).to_bytes().expect("encode");
+
+        assert_eq!(processing, b"\x01\x01\x8a\xaa\xae\x0d\x1e\x00\x00");
+        assert_eq!(
+            completed,
+            b"\x01\x00\x8a\xaa\xae\x0d\x80\xa3\x05\x00\x01\xc9\x01\x01\x0ccontent-type\x0atext/plain\x06issued"
+        );
+    }
 }

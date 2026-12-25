@@ -16,9 +16,13 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use redis::Client;
+use redis::IntoConnectionInfo;
+use redis::RedisResult;
 use redis::Script;
 use redis::aio::ConnectionManager;
 use redis::aio::ConnectionManagerConfig;
+use redis::io::tcp::TcpSettings;
+use redis::io::tcp::socket2::TcpKeepalive;
 
 use self::claim::ClaimReply;
 use crate::FencedOutcome;
@@ -34,6 +38,9 @@ use crate::key::IdempotencyKey;
 mod claim;
 mod error;
 mod wire;
+
+#[doc(no_inline)]
+pub use redis;
 
 #[doc(inline)]
 pub use self::error::ValkeyError;
@@ -68,6 +75,15 @@ static TOUCH_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
 /// The default connection and response timeout, five seconds.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The longest TTL sent to the server, thirty years. `PEXPIRE` rejects a count that overflows.
+const MAX_TTL: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+
+/// The idle time before the first TCP keepalive probe.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
+
+/// The time between TCP keepalive probes.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
 /// An [`IdempotencyStore`] backed by Valkey or Redis.
 #[derive(Clone)]
 pub struct ValkeyStore {
@@ -77,6 +93,9 @@ pub struct ValkeyStore {
 
     /// The store connection manager.
     conn: ConnectionManager,
+
+    /// The time a command may take, a wait for a reconnect included.
+    response_timeout: Duration,
 }
 
 impl ValkeyStore {
@@ -90,7 +109,20 @@ impl ValkeyStore {
         format!("{}::idempotent_ft_seq", self.prefix)
     }
 
+    /// Runs a command within the response timeout.
+    async fn bounded<T>(
+        &self,
+        command: impl Future<Output = RedisResult<T>>,
+    ) -> Result<T, ValkeyError> {
+        match tokio::time::timeout(self.response_timeout, command).await {
+            Ok(result) => Ok(result?),
+            Err(elapsed) => Err(ValkeyError::Unavailable(Box::new(elapsed))),
+        }
+    }
+
     /// Sends a `PING` to the server, for readiness probes.
+    ///
+    /// If it still fails once the server is back, only a new store reconnects.
     ///
     /// # Errors
     ///
@@ -105,13 +137,15 @@ impl ValkeyStore {
         )
     )]
     pub async fn ping(&self) -> Result<(), ValkeyError> {
-        redis::cmd("PING")
-            .query_async::<()>(&mut self.conn.clone())
-            .await?;
-        Ok(())
+        let mut conn = self.conn.clone();
+        self.bounded(redis::cmd("PING").query_async(&mut conn))
+            .await
     }
 
     /// Starts building a store that connects to the given URL without a key prefix.
+    ///
+    /// A `rediss://` URL connects over TLS with aws-lc-rs. A program that also enables another
+    /// rustls provider must install a default provider first.
     pub fn with_url(url: impl Into<String>) -> ValkeyStoreBuilder {
         ValkeyStoreBuilder {
             source: Source::Url(url.into()),
@@ -122,6 +156,8 @@ impl ValkeyStore {
     }
 
     /// Starts building a store backed with the given client and no key prefix.
+    ///
+    /// The store sets TCP keepalive only for a URL, so set it on the client.
     pub const fn with_client(client: Client) -> ValkeyStoreBuilder {
         ValkeyStoreBuilder {
             source: Source::Client(client),
@@ -168,16 +204,19 @@ impl IdempotencyStore for ValkeyStore {
     ) -> Result<InsertResult, Self::Error> {
         let prefixed_key = self.prefixed_key(key);
         let wire = WireEntry::from(&entry);
-        let ttl_ms = entry.ttl.as_millis();
         let serialized = wire.to_bytes()?;
 
-        let reply: ClaimReply = CLAIM_SCRIPT
-            .key(prefixed_key)
-            .key(self.counter_key())
-            .arg(serialized)
-            .arg(ttl_ms)
-            .arg(entry.fingerprint)
-            .invoke_async(&mut self.conn.clone())
+        let mut conn = self.conn.clone();
+        let reply: ClaimReply = self
+            .bounded(
+                CLAIM_SCRIPT
+                    .key(prefixed_key)
+                    .key(self.counter_key())
+                    .arg(serialized)
+                    .arg(ttl_millis(entry.ttl))
+                    .arg(entry.fingerprint.0)
+                    .invoke_async(&mut conn),
+            )
             .await?;
 
         match reply {
@@ -207,14 +246,18 @@ impl IdempotencyStore for ValkeyStore {
     ) -> Result<FencedOutcome, Self::Error> {
         let prefixed = self.prefixed_key(key);
         let serialized = WireEntry::from(&entry).to_bytes()?;
-        let value: i64 = COMPLETE_SCRIPT
-            .key(&prefixed)
-            .arg(serialized)
-            .arg(format!("{:016x}", fencing_token.run_id))
-            .arg(fencing_token.sequence)
-            .arg(entry.ttl.as_millis())
-            .arg(entry.fingerprint)
-            .invoke_async(&mut self.conn.clone())
+        let mut conn = self.conn.clone();
+        let value: i64 = self
+            .bounded(
+                COMPLETE_SCRIPT
+                    .key(&prefixed)
+                    .arg(serialized)
+                    .arg(format!("{:016x}", fencing_token.run_id))
+                    .arg(fencing_token.sequence)
+                    .arg(ttl_millis(entry.ttl))
+                    .arg(entry.fingerprint.0)
+                    .invoke_async(&mut conn),
+            )
             .await?;
 
         decode_sentinel(value)
@@ -235,11 +278,15 @@ impl IdempotencyStore for ValkeyStore {
         fencing_token: FencingToken,
     ) -> Result<FencedOutcome, Self::Error> {
         let prefixed = self.prefixed_key(key);
-        let value: i64 = REMOVE_SCRIPT
-            .key(&prefixed)
-            .arg(format!("{:016x}", fencing_token.run_id))
-            .arg(fencing_token.sequence)
-            .invoke_async(&mut self.conn.clone())
+        let mut conn = self.conn.clone();
+        let value: i64 = self
+            .bounded(
+                REMOVE_SCRIPT
+                    .key(&prefixed)
+                    .arg(format!("{:016x}", fencing_token.run_id))
+                    .arg(fencing_token.sequence)
+                    .invoke_async(&mut conn),
+            )
             .await?;
 
         decode_sentinel(value)
@@ -261,14 +308,16 @@ impl IdempotencyStore for ValkeyStore {
         ttl: Duration,
     ) -> Result<FencedOutcome, Self::Error> {
         let prefixed = self.prefixed_key(key);
-        let ttl_ms = ttl.as_millis();
-
-        let value: i64 = TOUCH_SCRIPT
-            .key(&prefixed)
-            .arg(format!("{:016x}", fencing_token.run_id))
-            .arg(fencing_token.sequence)
-            .arg(ttl_ms)
-            .invoke_async(&mut self.conn.clone())
+        let mut conn = self.conn.clone();
+        let value: i64 = self
+            .bounded(
+                TOUCH_SCRIPT
+                    .key(&prefixed)
+                    .arg(format!("{:016x}", fencing_token.run_id))
+                    .arg(fencing_token.sequence)
+                    .arg(ttl_millis(ttl))
+                    .invoke_async(&mut conn),
+            )
             .await?;
 
         decode_sentinel(value)
@@ -285,11 +334,9 @@ impl IdempotencyStore for ValkeyStore {
     )]
     async fn purge(&self, key: &IdempotencyKey) -> Result<(), Self::Error> {
         let key = self.prefixed_key(key);
-        redis::cmd("DEL")
-            .arg(key)
-            .exec_async(&mut self.conn.clone())
-            .await?;
-        Ok(())
+        let mut conn = self.conn.clone();
+        self.bounded(redis::cmd("DEL").arg(key).exec_async(&mut conn))
+            .await
     }
 }
 
@@ -297,6 +344,11 @@ impl IdempotencyStore for ValkeyStore {
 fn decode_sentinel(value: i64) -> Result<FencedOutcome, ValkeyError> {
     FencedOutcome::from_sentinel(value)
         .ok_or_else(|| ValkeyError::Decode(format!("unexpected fenced outcome {value}").into()))
+}
+
+/// Returns the TTL in milliseconds, capped at what the server accepts.
+fn ttl_millis(ttl: Duration) -> u128 {
+    ttl.min(MAX_TTL).as_millis()
 }
 
 /// A [`ValkeyStore`] builder.
@@ -318,6 +370,36 @@ enum Source {
     Manager(ConnectionManager),
 }
 
+impl Source {
+    /// Connects to the server, with TCP keepalive when the source is a URL.
+    async fn connect(
+        self,
+        config: ConnectionManagerConfig,
+        response_timeout: Duration,
+    ) -> Result<ConnectionManager, ValkeyError> {
+        let client = match self {
+            Self::Url(url) => {
+                let keepalive = TcpKeepalive::new()
+                    .with_time(KEEPALIVE_IDLE)
+                    .with_interval(KEEPALIVE_INTERVAL);
+                let tcp = TcpSettings::default().set_keepalive(keepalive);
+                // Keepalive sends no probe while sent data waits for its acknowledgement.
+                #[cfg(target_os = "linux")]
+                let tcp = tcp.set_user_timeout(response_timeout * 2);
+                let connection = url
+                    .into_connection_info()
+                    .map_err(|error| ValkeyError::InvalidUrl(Box::new(error)))?
+                    .set_tcp_settings(tcp);
+                Client::open(connection)
+                    .map_err(|error| ValkeyError::InvalidUrl(Box::new(error)))?
+            }
+            Self::Client(client) => client,
+            Self::Manager(conn) => return Ok(conn),
+        };
+        Ok(client.get_connection_manager_with_config(config).await?)
+    }
+}
+
 impl ValkeyStoreBuilder {
     /// Sets the key prefix (service name).
     ///
@@ -327,13 +409,13 @@ impl ValkeyStoreBuilder {
         self
     }
 
-    /// Sets the time a connection attempt may take.
+    /// Sets the time a connection attempt, and the build as a whole, may take.
     pub const fn connection_timeout(mut self, timeout: Duration) -> Self {
         self.connection_timeout = timeout;
         self
     }
 
-    /// Sets the time a command may take to respond.
+    /// Sets the time a command may take, a wait for a reconnect included.
     pub const fn response_timeout(mut self, timeout: Duration) -> Self {
         self.response_timeout = timeout;
         self
@@ -341,31 +423,38 @@ impl ValkeyStoreBuilder {
 
     /// Builds the store, connecting when it was given a URL or a client.
     ///
-    /// A manager passed to [`ValkeyStore::with_connection_manager`] is used as it is, with the
-    /// timeouts it was created with.
+    /// A manager passed to [`ValkeyStore::with_connection_manager`] keeps the timeouts it was
+    /// created with, and the response timeout set here bounds each command as well. A connection
+    /// made from a URL has TCP keepalive on.
     ///
     /// # Errors
     ///
-    /// Returns an error if the prefix has a reserved separator or control character, the URL does
-    /// not parse, or the manager cannot be created.
+    /// Returns an error if the prefix or the URL is invalid, or the server cannot be reached
+    /// within the connection timeout.
     pub async fn try_build(self) -> Result<ValkeyStore, ValkeyError> {
-        let prefix = self.prefix.unwrap_or_default();
+        let Self {
+            source,
+            prefix,
+            connection_timeout,
+            response_timeout,
+        } = self;
+        let prefix = prefix.unwrap_or_default();
         if prefix.chars().any(IdempotencyKey::is_reserved) {
             return Err(ValkeyError::InvalidPrefix(prefix));
         }
         let config = ConnectionManagerConfig::new()
-            .set_connection_timeout(Some(self.connection_timeout))
-            .set_response_timeout(Some(self.response_timeout));
-        let conn = match self.source {
-            Source::Url(url) => {
-                let client =
-                    Client::open(url).map_err(|error| ValkeyError::InvalidUrl(Box::new(error)))?;
-                client.get_connection_manager_with_config(config).await?
-            }
-            Source::Client(client) => client.get_connection_manager_with_config(config).await?,
-            Source::Manager(conn) => conn,
+            .set_connection_timeout(Some(connection_timeout))
+            .set_response_timeout(Some(response_timeout));
+        let connect = source.connect(config, response_timeout);
+        let conn = match tokio::time::timeout(connection_timeout, connect).await {
+            Ok(connected) => connected?,
+            Err(elapsed) => return Err(ValkeyError::Unavailable(Box::new(elapsed))),
         };
-        Ok(ValkeyStore { prefix, conn })
+        Ok(ValkeyStore {
+            prefix,
+            conn,
+            response_timeout,
+        })
     }
 }
 

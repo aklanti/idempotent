@@ -218,7 +218,7 @@ If the process dies after the side effect ran but before the completion was stor
 
 Enable AOF persistence (`appendonly yes`) and disable eviction (`maxmemory-policy noeviction`), because an evicted key loses its claim and the retry runs again. Use a single node. Valkey Cluster is not supported, because the claim script writes the entry and the fencing-token counter, two keys in different slots, which a cluster rejects. A failover to a replica changes the server's run id, so attempts started on the old primary are fenced after promotion. Claims that had not replicated are gone with their keys. With `appendfsync everysec` a crash can still lose the last second of claims; `appendfsync always` closes that window at one fsync per claim.
 
-`with_url` builds a store from a connection string; `with_client` and `with_connection_manager` take a redis client or a manager the application already has. Every connection attempt and every command is bounded, five seconds each by default:
+`with_url` builds a store from a connection string; `with_client` and `with_connection_manager` take a redis client or a manager the application already has. Building the store and each command are bounded, five seconds each by default, a wait for a reconnect included. A connection made from a URL has TCP keepalive on, and a `rediss://` URL connects over TLS with aws-lc-rs:
 
 ```rust,no_run
 use std::time::Duration;

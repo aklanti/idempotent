@@ -1,12 +1,13 @@
 use redis::RedisError;
+use redis::RetryMethod;
 
 /// Errors returned by [`ValkeyStore`](super::ValkeyStore) operations.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ValkeyError {
-    /// A connection or network error.
-    #[error("connection error")]
-    Connection(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The server did not run the command.
+    #[error("the server rejected the command")]
+    Command(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The stored entry could not be decoded.
     #[error("decode error")]
     Decode(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -16,11 +17,17 @@ pub enum ValkeyError {
     /// The connection URL could not be parsed.
     #[error("invalid connection url")]
     InvalidUrl(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The server could not be reached, did not reply in time, or cannot serve the command now.
+    #[error("the server is unavailable")]
+    Unavailable(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl From<RedisError> for ValkeyError {
     fn from(error: RedisError) -> Self {
-        Self::Connection(Box::new(error))
+        match error.retry_method() {
+            RetryMethod::NoRetry => Self::Command(Box::new(error)),
+            _ => Self::Unavailable(Box::new(error)),
+        }
     }
 }
 
