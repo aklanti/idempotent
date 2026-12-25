@@ -77,7 +77,7 @@ optional = true
 ignored = ["rustls"]
 
 [dev-dependencies]
-googletest = "0.14"
+googletest = "0.15"
 testcontainers = { version = "0.27", default-features = false, features = ["aws-lc-rs"] }
 testcontainers-modules = { version = "0.15", default-features = false, features = ["aws-lc-rs", "valkey"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
