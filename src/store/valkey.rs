@@ -256,7 +256,7 @@ impl IdempotencyStore for ValkeyStore {
                 COMPLETE_SCRIPT
                     .key(&prefixed)
                     .arg(serialized)
-                    .arg(format!("{:016x}", fencing_token.run_id))
+                    .arg(run_id_hex(fencing_token))
                     .arg(fencing_token.sequence)
                     .arg(ttl_millis(entry.ttl))
                     .arg(entry.fingerprint.get())
@@ -288,7 +288,7 @@ impl IdempotencyStore for ValkeyStore {
             .bounded(
                 REMOVE_SCRIPT
                     .key(&prefixed)
-                    .arg(format!("{:016x}", fencing_token.run_id))
+                    .arg(run_id_hex(fencing_token))
                     .arg(fencing_token.sequence)
                     .invoke_async(&mut conn),
             )
@@ -319,7 +319,7 @@ impl IdempotencyStore for ValkeyStore {
             .bounded(
                 TOUCH_SCRIPT
                     .key(&prefixed)
-                    .arg(format!("{:016x}", fencing_token.run_id))
+                    .arg(run_id_hex(fencing_token))
                     .arg(fencing_token.sequence)
                     .arg(ttl_millis(ttl))
                     .invoke_async(&mut conn),
@@ -351,6 +351,11 @@ impl IdempotencyStore for ValkeyStore {
 fn decode_sentinel(value: i64) -> Result<FencedOutcome, ValkeyError> {
     FencedOutcome::from_sentinel(value)
         .ok_or_else(|| ValkeyError::Decode(format!("unexpected fenced outcome {value}").into()))
+}
+
+/// Returns the token's run id as the 16 hex digits the scripts compare.
+fn run_id_hex(token: FencingToken) -> String {
+    format!("{:016x}", token.run_id)
 }
 
 /// Returns the TTL in milliseconds, capped at what the server accepts.
@@ -503,6 +508,7 @@ mod tests {
     use crate::fencing_token::Rejection;
     use crate::fingerprint::DefaultFingerprintStrategy;
     use crate::fingerprint::FingerprintStrategy;
+    use crate::store::contract;
 
     const fn assert_usable_with_middleware<S: IdempotencyStore + Clone + Send + Sync + 'static>() {}
     const _: () = assert_usable_with_middleware::<ValkeyStore>();
@@ -557,12 +563,18 @@ mod tests {
         u64::from_str_radix(&run_id[..16], 16).expect("hex run id")
     }
 
-    fn response(body: &'static [u8]) -> CachedResponse {
-        CachedResponse {
-            status_code: 200,
-            metadata: Metadata::default(),
-            body: Bytes::from_static(body),
-        }
+    #[gtest]
+    #[tokio::test]
+    async fn valkey_store_follows_contract() {
+        let (store, _container) = new_store().await;
+        contract::check(&store).await;
+    }
+
+    #[gtest]
+    fn run_id_hex_keeps_leading_zeros() {
+        let token = FencingToken::new(0xa1, 1);
+
+        expect_that!(run_id_hex(token), eq("00000000000000a1"));
     }
 
     #[gtest]
@@ -574,45 +586,6 @@ mod tests {
             .try_build()
             .await;
         expect_that!(result, err(pat!(ValkeyError::InvalidPrefix(anything()))));
-    }
-
-    #[gtest]
-    #[tokio::test]
-    async fn complete_and_replay() {
-        let (store, _container) = new_store().await;
-
-        let key = IdempotencyKey::try_new("sankara").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute("/list", &[]);
-        let entry = IdempotencyEntry::new(fingerprint, TTL);
-        let response = CachedResponse {
-            status_code: 200,
-            metadata: Metadata::default(),
-            body: Bytes::from_static(b"ok"),
-        };
-        let first = store.try_insert(&key, entry).await;
-        let InsertResult::Claimed { fencing_token } = first.expect("a result") else {
-            panic!("expected a fresh claim");
-        };
-
-        let duplicate = store.try_insert(&key, entry).await;
-        let Ok(InsertResult::Exists(ExistingEntry::Processing(existing))) = duplicate else {
-            panic!("expected Exists(Processing), got {duplicate:?}")
-        };
-        expect_that!(existing.fingerprint, eq(fingerprint));
-        expect_that!(existing.ttl, eq(TTL));
-
-        let completed = entry.complete(response, TTL);
-        let result = store.complete(&key, completed, fencing_token).await;
-
-        expect_that!(result, ok(eq(&FencedOutcome::Applied)));
-        let entry = IdempotencyEntry::new(fingerprint, TTL);
-        let replay = store.try_insert(&key, entry).await;
-        let Ok(InsertResult::Exists(ExistingEntry::Completed(entry))) = replay else {
-            panic!("expected Exists(Completed), got {replay:?}")
-        };
-        let response = entry.response();
-        expect_that!(response.status_code, eq(200));
-        expect_that!(response.body, eq(&Bytes::from_static(b"ok")));
     }
 
     #[gtest]
@@ -708,208 +681,6 @@ mod tests {
         );
         let live = store.complete(&key, completed, after).await;
         expect_that!(live, ok(eq(&FencedOutcome::Applied)));
-    }
-
-    #[gtest]
-    #[tokio::test]
-    async fn complete_after_complete_is_rejected() {
-        let (store, _container) = new_store().await;
-        let key = IdempotencyKey::try_new("sankara").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute("/list", &[]);
-        let Ok(InsertResult::Claimed { fencing_token }) = store
-            .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
-            .await
-        else {
-            panic!("expected a fresh claim");
-        };
-
-        let first = IdempotencyEntry::new(fingerprint, TTL).complete(response(b"first"), TTL);
-        let applied = store.complete(&key, first, fencing_token).await;
-        expect_that!(applied, ok(eq(&FencedOutcome::Applied)));
-
-        let second = IdempotencyEntry::new(fingerprint, TTL).complete(response(b"second"), TTL);
-        let rejected = store.complete(&key, second, fencing_token).await;
-        expect_that!(
-            rejected,
-            ok(eq(&FencedOutcome::Rejected(Rejection::AlreadyCompleted)))
-        );
-
-        let replay = store
-            .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
-            .await;
-        let Ok(InsertResult::Exists(ExistingEntry::Completed(entry))) = replay else {
-            panic!("expected Exists(Completed), got {replay:?}")
-        };
-        expect_that!(entry.response().body, eq(&Bytes::from_static(b"first")));
-    }
-
-    #[gtest]
-    #[tokio::test]
-    async fn foreign_token_after_complete_is_rejected() {
-        let (store, _container) = new_store().await;
-        let key = IdempotencyKey::try_new("sankara").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute("/list", &[]);
-        let Ok(InsertResult::Claimed { fencing_token }) = store
-            .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
-            .await
-        else {
-            panic!("expected a fresh claim");
-        };
-        let completed = IdempotencyEntry::new(fingerprint, TTL).complete(response(b"first"), TTL);
-        expect_that!(
-            store.complete(&key, completed, fencing_token).await,
-            ok(eq(&FencedOutcome::Applied))
-        );
-
-        // The attempt that lost the key learns another attempt owns it, not that it expired.
-        let foreign = FencingToken::new(fencing_token.run_id, fencing_token.sequence + 1);
-        let late = IdempotencyEntry::new(fingerprint, TTL).complete(response(b"late"), TTL);
-        expect_that!(
-            store.complete(&key, late, foreign).await,
-            ok(eq(&FencedOutcome::Rejected(Rejection::FencingMismatch)))
-        );
-        expect_that!(
-            store.touch(&key, foreign, TTL).await,
-            ok(eq(&FencedOutcome::Rejected(Rejection::FencingMismatch)))
-        );
-
-        let replay = store
-            .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
-            .await;
-        let Ok(InsertResult::Exists(ExistingEntry::Completed(entry))) = replay else {
-            panic!("expected Exists(Completed), got {replay:?}")
-        };
-        expect_that!(entry.response().body, eq(&Bytes::from_static(b"first")));
-    }
-
-    #[gtest]
-    #[tokio::test]
-    async fn complete_with_foreign_fingerprint_is_rejected() {
-        let (store, _container) = new_store().await;
-        let key = IdempotencyKey::try_new("sankara").expect("valid key");
-        let claimed = DefaultFingerprintStrategy.compute("/list", b"original");
-        let Ok(InsertResult::Claimed { fencing_token }) = store
-            .try_insert(&key, IdempotencyEntry::new(claimed, TTL))
-            .await
-        else {
-            panic!("expected a fresh claim");
-        };
-
-        let foreign = DefaultFingerprintStrategy.compute("/list", b"different");
-        let completed = IdempotencyEntry::new(foreign, TTL).complete(response(b"ok"), TTL);
-        let rejected = store.complete(&key, completed, fencing_token).await;
-        expect_that!(
-            rejected,
-            ok(eq(&FencedOutcome::Rejected(Rejection::FingerprintMismatch)))
-        );
-
-        let replay = store
-            .try_insert(&key, IdempotencyEntry::new(claimed, TTL))
-            .await;
-        expect_that!(
-            replay,
-            ok(pat!(InsertResult::Exists(pat!(ExistingEntry::Processing(
-                _
-            )))))
-        );
-    }
-
-    #[gtest]
-    #[tokio::test]
-    async fn touch_after_complete_is_rejected() {
-        let (store, _container) = new_store().await;
-        let key = IdempotencyKey::try_new("sankara").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute("/list", &[]);
-        let Ok(InsertResult::Claimed { fencing_token }) = store
-            .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
-            .await
-        else {
-            panic!("expected a fresh claim");
-        };
-
-        let live = store.touch(&key, fencing_token, TTL).await;
-        expect_that!(live, ok(eq(&FencedOutcome::Applied)));
-
-        let completed = IdempotencyEntry::new(fingerprint, TTL).complete(response(b"ok"), TTL);
-        let applied = store.complete(&key, completed, fencing_token).await;
-        expect_that!(applied, ok(eq(&FencedOutcome::Applied)));
-
-        let rejected = store.touch(&key, fencing_token, TTL).await;
-        expect_that!(
-            rejected,
-            ok(eq(&FencedOutcome::Rejected(Rejection::AlreadyCompleted)))
-        );
-    }
-
-    #[gtest]
-    #[tokio::test]
-    async fn remove_keeps_completed_entry() {
-        let (store, _container) = new_store().await;
-        let key = IdempotencyKey::try_new("sankara").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute("/list", &[]);
-        let Ok(InsertResult::Claimed { fencing_token }) = store
-            .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
-            .await
-        else {
-            panic!("expected a fresh claim");
-        };
-        let completed = IdempotencyEntry::new(fingerprint, TTL).complete(response(b"kept"), TTL);
-        let applied = store.complete(&key, completed, fencing_token).await;
-        expect_that!(applied, ok(eq(&FencedOutcome::Applied)));
-
-        let removed = store.remove(&key, fencing_token).await;
-
-        expect_that!(
-            removed,
-            ok(eq(&FencedOutcome::Rejected(Rejection::AlreadyCompleted)))
-        );
-        let replay = store
-            .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
-            .await;
-        expect_that!(
-            replay,
-            ok(pat!(InsertResult::Exists(pat!(ExistingEntry::Completed(
-                anything()
-            )))))
-        );
-    }
-
-    #[gtest]
-    #[tokio::test]
-    async fn remove_requires_the_token_and_purge_does_not() {
-        let (store, _container) = new_store().await;
-        let key = IdempotencyKey::try_new("sankara").expect("valid key");
-        let fingerprint = DefaultFingerprintStrategy.compute("/list", &[]);
-        let Ok(InsertResult::Claimed { fencing_token }) = store
-            .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
-            .await
-        else {
-            panic!("expected a fresh claim");
-        };
-
-        let foreign = FencingToken::new(fencing_token.run_id, fencing_token.sequence + 1);
-        expect_that!(
-            store.remove(&key, foreign).await,
-            ok(eq(&FencedOutcome::Rejected(Rejection::FencingMismatch)))
-        );
-        expect_that!(
-            store.remove(&key, fencing_token).await,
-            ok(eq(&FencedOutcome::Applied))
-        );
-        expect_that!(
-            store.remove(&key, fencing_token).await,
-            ok(eq(&FencedOutcome::Rejected(Rejection::KeyExpired)))
-        );
-
-        let reclaimed = store
-            .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
-            .await;
-        expect_that!(reclaimed, ok(pat!(InsertResult::Claimed { .. })));
-        expect_that!(store.purge(&key).await, ok(anything()));
-        let free = store
-            .try_insert(&key, IdempotencyEntry::new(fingerprint, TTL))
-            .await;
-        expect_that!(free, ok(pat!(InsertResult::Claimed { .. })));
     }
 
     #[gtest]

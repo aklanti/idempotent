@@ -9,6 +9,8 @@ use crate::entry::IdempotencyEntry;
 use crate::entry::Processing;
 use crate::fencing_token::FencingToken;
 use crate::key::IdempotencyKey;
+#[cfg(all(test, any(feature = "memory", feature = "valkey")))]
+mod contract;
 #[cfg(feature = "memory")]
 pub mod memory;
 #[cfg(feature = "valkey")]
