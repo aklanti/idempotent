@@ -375,6 +375,10 @@ impl Source {
     async fn connect(
         self,
         config: ConnectionManagerConfig,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(unused_variables, reason = "only Linux has a TCP user timeout")
+        )]
         response_timeout: Duration,
     ) -> Result<ConnectionManager, ValkeyError> {
         let client = match self {

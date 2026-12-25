@@ -271,7 +271,7 @@ mod tests {
 
     #[gtest]
     fn complete_keeps_fingerprint_and_takes_completed_ttl() {
-        let fingerprint = Fingerprint(0x1ab950a);
+        let fingerprint = Fingerprint::new(0x1ab950a);
         let entry = IdempotencyEntry::new(fingerprint, Duration::from_secs(30));
         let response = CachedResponse {
             status_code: 200,
@@ -288,7 +288,7 @@ mod tests {
 
     #[gtest]
     fn replay_resolves_all_three_cases() {
-        let fingerprint = Fingerprint(1);
+        let fingerprint = Fingerprint::new(1);
         let response = CachedResponse {
             status_code: 200,
             metadata: Metadata::default(),
@@ -307,7 +307,7 @@ mod tests {
             eq(&ReplayOutcome::InFlight)
         );
         expect_that!(
-            ExistingEntry::Completed(completed).replay(Fingerprint(2)),
+            ExistingEntry::Completed(completed).replay(Fingerprint::new(2)),
             eq(&ReplayOutcome::FingerprintMismatch)
         );
     }
